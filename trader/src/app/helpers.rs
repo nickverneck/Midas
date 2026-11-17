@@ -201,12 +201,14 @@ struct OverlaySegment {
     color: Color,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OverlayGlyphKind {
     BuyMarker,
     SellMarker,
     BullishCross,
     BearishCross,
+    GateBullishCross,
+    GateBearishCross,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -288,6 +290,68 @@ fn append_overlay_series_segments(
         }
         previous = Some(current);
     }
+}
+
+fn append_directional_ema_gate_overlay(
+    gate: &crate::strategies::ema_crossover_gate::EmaCrossoverGateConfig,
+    bars: &[crate::broker::Bar],
+    closes: &[f64],
+    visible_start: usize,
+    overlay: &mut DashboardVisualOverlay,
+) -> bool {
+    if !gate.enabled || bars.len() < 2 {
+        return false;
+    }
+
+    let fast = ema_series(closes, gate.fast_length.max(1));
+    let slow = ema_series(closes, gate.slow_length.max(1));
+    append_overlay_series_segments(
+        &fast,
+        visible_start,
+        Color::LightCyan,
+        &mut overlay.indicator_segments,
+    );
+    append_overlay_series_segments(
+        &slow,
+        visible_start,
+        Color::LightMagenta,
+        &mut overlay.indicator_segments,
+    );
+
+    let warmup_bars = gate.warmup_bars();
+    for idx in visible_start.max(1)..closes.len() {
+        if idx + 1 < warmup_bars {
+            continue;
+        }
+        let prev_fast = fast[idx - 1];
+        let curr_fast = fast[idx];
+        let prev_slow = slow[idx - 1];
+        let curr_slow = slow[idx];
+        if !prev_fast.is_finite()
+            || !curr_fast.is_finite()
+            || !prev_slow.is_finite()
+            || !curr_slow.is_finite()
+        {
+            continue;
+        }
+
+        let center = ((idx - visible_start) as f64, (curr_fast + curr_slow) / 2.0);
+        if crossed_above(prev_fast, prev_slow, curr_fast, curr_slow) {
+            overlay.glyphs.push(OverlayGlyph {
+                center,
+                color: Color::Cyan,
+                kind: OverlayGlyphKind::GateBullishCross,
+            });
+        } else if crossed_below(prev_fast, prev_slow, curr_fast, curr_slow) {
+            overlay.glyphs.push(OverlayGlyph {
+                center,
+                color: Color::Magenta,
+                kind: OverlayGlyphKind::GateBearishCross,
+            });
+        }
+    }
+
+    true
 }
 
 fn crossed_above(prev_a: f64, prev_b: f64, curr_a: f64, curr_b: f64) -> bool {
@@ -568,14 +632,32 @@ impl App {
 
         match self.strategy.kind {
             StrategyKind::Native => match self.strategy.native_strategy {
+                NativeStrategyKind::EmaCross if self.strategy.native_ema.direction_gate.enabled => {
+                    "on | EMA + direction gate + fills".to_string()
+                }
                 NativeStrategyKind::EmaCross => "on | EMA fast/slow + fills".to_string(),
+                NativeStrategyKind::HmaCross
+                    if self.strategy.native_hma_cross.direction_gate.enabled =>
+                {
+                    "on | HMA + direction gate + fills".to_string()
+                }
                 NativeStrategyKind::HmaCross => "on | HMA fast/slow + fills".to_string(),
                 NativeStrategyKind::HeikinAshiColor => "on | Heikin-Ashi color + fills".to_string(),
                 NativeStrategyKind::VolumeAdaptiveHmaCross => {
-                    "on | volume-adaptive HMA + fills".to_string()
+                    let config = &self.strategy.native_volume_hma_cross;
+                    if config.ema_gate.enabled || config.hma_cross.direction_gate.enabled {
+                        "on | volume HMA + EMA gate(s) + fills".to_string()
+                    } else {
+                        "on | volume-adaptive HMA + fills".to_string()
+                    }
                 }
                 NativeStrategyKind::VolumeAdaptiveEmaCross => {
-                    "on | volume-adaptive EMA + fills".to_string()
+                    let config = &self.strategy.native_volume_ema_cross;
+                    if config.ema_gate.enabled || config.ema_cross.direction_gate.enabled {
+                        "on | volume EMA + EMA gate(s) + fills".to_string()
+                    } else {
+                        "on | volume-adaptive EMA + fills".to_string()
+                    }
                 }
                 NativeStrategyKind::HmaAngle => "on | HMA cross map + fills".to_string(),
                 NativeStrategyKind::Adx => "on | ADX/+DI/-DI + fills".to_string(),
@@ -635,6 +717,13 @@ impl App {
                     Color::Yellow,
                     &mut overlay.indicator_segments,
                 );
+                let has_direction_gate = append_directional_ema_gate_overlay(
+                    &self.strategy.native_ema.direction_gate,
+                    bars,
+                    &close,
+                    visible_start,
+                    &mut overlay,
+                );
 
                 let warmup_bars = self.strategy.native_ema.warmup_bars();
                 for idx in visible_start.max(1)..close.len() {
@@ -681,7 +770,11 @@ impl App {
                     }
                 }
 
-                overlay.label = "ema".to_string();
+                overlay.label = if has_direction_gate {
+                    "ema + gate".to_string()
+                } else {
+                    "ema".to_string()
+                };
             }
             NativeStrategyKind::HmaCross => {
                 let fast = hma_series(&close, self.strategy.native_hma_cross.fast_length.max(1));
@@ -697,6 +790,13 @@ impl App {
                     visible_start,
                     Color::Yellow,
                     &mut overlay.indicator_segments,
+                );
+                let has_direction_gate = append_directional_ema_gate_overlay(
+                    &self.strategy.native_hma_cross.direction_gate,
+                    bars,
+                    &close,
+                    visible_start,
+                    &mut overlay,
                 );
 
                 let warmup_bars = self.strategy.native_hma_cross.warmup_bars();
@@ -744,7 +844,11 @@ impl App {
                     }
                 }
 
-                overlay.label = "hma x".to_string();
+                overlay.label = if has_direction_gate {
+                    "hma x + gate".to_string()
+                } else {
+                    "hma x".to_string()
+                };
             }
             NativeStrategyKind::HeikinAshiColor => {
                 let heikin_bars = transform_bars_for_candle_mode(bars, CandleMode::HeikinAshi);
@@ -805,6 +909,13 @@ impl App {
                         &mut overlay.indicator_segments,
                     );
                 }
+                let has_direction_gate = append_directional_ema_gate_overlay(
+                    &config.hma_cross.direction_gate,
+                    bars,
+                    &close,
+                    visible_start,
+                    &mut overlay,
+                );
                 let warmup_bars = config.warmup_bars();
                 for idx in visible_start.max(1)..close.len() {
                     if idx + 1 < warmup_bars {
@@ -852,10 +963,11 @@ impl App {
                         });
                     }
                 }
-                overlay.label = if config.ema_gate.enabled {
-                    "hma+rvol+ema".to_string()
-                } else {
-                    "hma+rvol".to_string()
+                overlay.label = match (config.ema_gate.enabled, has_direction_gate) {
+                    (true, true) => "hma+rvol+ema+dir".to_string(),
+                    (true, false) => "hma+rvol+ema".to_string(),
+                    (false, true) => "hma+rvol+dir".to_string(),
+                    (false, false) => "hma+rvol".to_string(),
                 };
             }
             NativeStrategyKind::VolumeAdaptiveEmaCross => {
@@ -877,10 +989,18 @@ impl App {
                     Color::Yellow,
                     &mut overlay.indicator_segments,
                 );
-                overlay.label = if config.ema_gate.enabled {
-                    "ema+rvol+gate".to_string()
-                } else {
-                    "ema+rvol".to_string()
+                let has_direction_gate = append_directional_ema_gate_overlay(
+                    &config.ema_cross.direction_gate,
+                    bars,
+                    &close,
+                    visible_start,
+                    &mut overlay,
+                );
+                overlay.label = match (config.ema_gate.enabled, has_direction_gate) {
+                    (true, true) => "ema+rvol+2gates".to_string(),
+                    (true, false) => "ema+rvol+gate".to_string(),
+                    (false, true) => "ema+rvol+dir".to_string(),
+                    (false, false) => "ema+rvol".to_string(),
                 };
             }
             NativeStrategyKind::HmaAngle => {
@@ -955,8 +1075,37 @@ impl App {
             OverlayGlyphKind::BearishCross => {
                 draw_triangle_glyph(ctx, x, y, dx, dy, false, glyph.color);
             }
+            OverlayGlyphKind::GateBullishCross | OverlayGlyphKind::GateBearishCross => {
+                draw_gate_cross_glyph(ctx, x, y, dx, dy, glyph.color);
+            }
         }
     }
+}
+
+fn draw_gate_cross_glyph(
+    ctx: &mut ratatui::widgets::canvas::Context<'_>,
+    x: f64,
+    y: f64,
+    dx: f64,
+    dy: f64,
+    color: Color,
+) {
+    let marker_dx = dx * 0.7;
+    let marker_dy = dy * 0.7;
+    ctx.draw(&CanvasLine {
+        x1: x - marker_dx,
+        y1: y - marker_dy,
+        x2: x + marker_dx,
+        y2: y + marker_dy,
+        color,
+    });
+    ctx.draw(&CanvasLine {
+        x1: x - marker_dx,
+        y1: y + marker_dy,
+        x2: x + marker_dx,
+        y2: y - marker_dy,
+        color,
+    });
 }
 
 fn draw_triangle_glyph(
@@ -991,4 +1140,101 @@ fn draw_triangle_glyph(
         y2: base_y,
         color,
     });
+}
+
+#[cfg(test)]
+mod dashboard_visual_overlay_tests {
+    use super::*;
+    use crate::strategies::ema_crossover_gate::EmaCrossoverGateConfig;
+
+    fn test_bars() -> Vec<crate::broker::Bar> {
+        [
+            10.0, 11.0, 12.0, 13.0, 14.0, 13.0, 11.0, 9.0, 8.0, 9.0, 11.0, 13.0, 14.0, 15.0,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, close)| crate::broker::Bar {
+            ts_ns: index as i64 + 1,
+            open: close,
+            high: close,
+            low: close,
+            close,
+            volume: Some(1.0),
+        })
+        .collect()
+    }
+
+    fn overlay_for(kind: NativeStrategyKind, gate_enabled: bool) -> DashboardVisualOverlay {
+        let mut app = App::new(AppConfig::default());
+        app.strategy.kind = StrategyKind::Native;
+        app.strategy.native_strategy = kind;
+        app.strategy.native_ema.fast_length = 2;
+        app.strategy.native_ema.slow_length = 3;
+        app.strategy.native_ema.direction_gate = EmaCrossoverGateConfig {
+            enabled: gate_enabled,
+            fast_length: 2,
+            slow_length: 4,
+            ..EmaCrossoverGateConfig::default()
+        };
+        app.strategy.native_hma_cross.fast_length = 2;
+        app.strategy.native_hma_cross.slow_length = 3;
+        app.strategy.native_hma_cross.direction_gate = EmaCrossoverGateConfig {
+            enabled: gate_enabled,
+            fast_length: 2,
+            slow_length: 4,
+            ..EmaCrossoverGateConfig::default()
+        };
+
+        let bars = test_bars();
+        app.build_dashboard_visual_overlay(&bars, 0, &[], &[])
+    }
+
+    #[test]
+    fn directional_ema_gate_lines_and_crosses_are_added_for_ema_and_hma_charts() {
+        let bars = test_bars();
+        let expected_gate_segments = 2 * (bars.len() - 1);
+
+        for kind in [NativeStrategyKind::EmaCross, NativeStrategyKind::HmaCross] {
+            let with_gate = overlay_for(kind, true);
+            let without_gate = overlay_for(kind, false);
+
+            assert!(
+                with_gate.label.contains("gate"),
+                "{kind:?}: {}",
+                with_gate.label
+            );
+            assert!(
+                with_gate.indicator_segments.len()
+                    >= without_gate.indicator_segments.len() + expected_gate_segments,
+                "{kind:?}: gate should contribute both EMA lines"
+            );
+            assert!(
+                with_gate.glyphs.iter().any(|glyph| matches!(
+                    glyph.kind,
+                    OverlayGlyphKind::GateBullishCross | OverlayGlyphKind::GateBearishCross
+                )),
+                "{kind:?}: expected a distinct gate-cross marker"
+            );
+            assert!(
+                with_gate
+                    .glyphs
+                    .iter()
+                    .any(|glyph| matches!(glyph.kind, OverlayGlyphKind::GateBullishCross)),
+                "{kind:?}: expected a bullish gate-cross marker"
+            );
+            assert!(
+                with_gate
+                    .glyphs
+                    .iter()
+                    .any(|glyph| matches!(glyph.kind, OverlayGlyphKind::GateBearishCross)),
+                "{kind:?}: expected a bearish gate-cross marker"
+            );
+            assert!(with_gate.glyphs.iter().any(|glyph| {
+                glyph.kind == OverlayGlyphKind::GateBullishCross && glyph.color == Color::Cyan
+            }));
+            assert!(with_gate.glyphs.iter().any(|glyph| {
+                glyph.kind == OverlayGlyphKind::GateBearishCross && glyph.color == Color::Magenta
+            }));
+        }
+    }
 }
