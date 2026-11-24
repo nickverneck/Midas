@@ -90,6 +90,7 @@ impl App {
             | Focus::EmaInverted
             | Focus::EmaDirectionGateEnabled
             | Focus::EmaDirectionGateFlatOnly
+            | Focus::EmaDirectionGateExitBlockedCross
             | Focus::EmaDirectionGateFastLength
             | Focus::EmaDirectionGateSlowLength
             | Focus::EmaTakeProfitTicks

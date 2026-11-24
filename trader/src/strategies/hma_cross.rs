@@ -627,6 +627,15 @@ impl HmaCrossConfig {
     }
 
     pub fn evaluate(&self, bars: &[Bar], current_side: Option<PositionSide>) -> HmaCrossEvaluation {
+        self.evaluate_legacy(bars, current_side, true)
+    }
+
+    fn evaluate_legacy(
+        &self,
+        bars: &[Bar],
+        current_side: Option<PositionSide>,
+        apply_direction_gate: bool,
+    ) -> HmaCrossEvaluation {
         let Some(last_bar) = bars.last() else {
             return HmaCrossEvaluation {
                 signal: StrategySignal::Hold,
@@ -691,7 +700,7 @@ impl HmaCrossConfig {
             prev_slow,
             curr_fast,
             curr_slow,
-            Some(self.direction_gate.evaluate(bars)),
+            apply_direction_gate.then(|| self.direction_gate.evaluate(bars)),
         )
     }
 
@@ -796,22 +805,35 @@ impl HmaCrossConfig {
         if self.inverted {
             std::mem::swap(&mut buy_signal, &mut sell_signal);
         }
-        let (buy_signal, sell_signal, gate_hold_reason) = direction_gate
+        let gate_result = direction_gate
             .map(|gate| {
                 filter_position_entry_signals(
                     &self.direction_gate,
                     gate,
                     buy_signal,
                     sell_signal,
-                    current_side.is_some(),
+                    current_side,
+                    Some(curr_fast),
+                    Some(curr_slow),
                 )
             })
-            .unwrap_or((buy_signal, sell_signal, None));
+            .unwrap_or(crate::strategies::ema_crossover_gate::EmaGateFilterResult {
+                buy: buy_signal,
+                sell: sell_signal,
+                exit_position: false,
+                hold_reason: None,
+            });
+        let buy_signal = gate_result.buy;
+        let sell_signal = gate_result.sell;
 
-        let signal = resolve_signal(buy_signal, sell_signal, current_side);
+        let signal = if gate_result.exit_position {
+            StrategySignal::ExitPosition
+        } else {
+            resolve_signal(buy_signal, sell_signal, current_side)
+        };
         let hold_reason = if signal != StrategySignal::Hold {
             None
-        } else if let Some(reason) = gate_hold_reason {
+        } else if let Some(reason) = gate_result.hold_reason {
             Some(reason)
         } else if buy_signal && current_side == Some(PositionSide::Long) {
             Some("buy_cross_already_long")
@@ -877,7 +899,7 @@ impl HmaCrossConfig {
             runtime.direction_gate_runtime = EmaCrossExecutionState::default();
         }
         let mut evaluation = match self.calculation_mode {
-            HmaCalculationMode::Legacy => self.evaluate(bars, current_side),
+            HmaCalculationMode::Legacy => self.evaluate_legacy(bars, current_side, false),
             HmaCalculationMode::Incremental => {
                 self.evaluate_incremental(runtime, bars, current_side)
             }
@@ -946,21 +968,26 @@ impl HmaCrossConfig {
                     market_update,
                 )
             };
-            let (buy_signal, sell_signal, gate_hold_reason) = filter_position_entry_signals(
+            let gate_result = filter_position_entry_signals(
                 &self.direction_gate,
                 gate,
                 evaluation.signal == StrategySignal::EnterLong,
                 evaluation.signal == StrategySignal::EnterShort,
-                current_side.is_some(),
+                current_side,
+                Some(fast),
+                Some(slow),
             );
-            if (evaluation.signal == StrategySignal::EnterLong && !buy_signal)
-                || (evaluation.signal == StrategySignal::EnterShort && !sell_signal)
+            if gate_result.exit_position {
+                evaluation.signal = StrategySignal::ExitPosition;
+                evaluation.hold_reason = None;
+            } else if (evaluation.signal == StrategySignal::EnterLong && !gate_result.buy)
+                || (evaluation.signal == StrategySignal::EnterShort && !gate_result.sell)
             {
                 evaluation.signal = StrategySignal::Hold;
-                evaluation.hold_reason = gate_hold_reason;
+                evaluation.hold_reason = gate_result.hold_reason;
             }
-            evaluation.effective_buy_signal = buy_signal;
-            evaluation.effective_sell_signal = sell_signal;
+            evaluation.effective_buy_signal = gate_result.buy;
+            evaluation.effective_sell_signal = gate_result.sell;
         }
 
         runtime.last_observed_side = Some(observed_side);
@@ -1331,21 +1358,17 @@ mod tests {
             slow_length: 4,
             direction_gate: EmaCrossoverGateConfig {
                 enabled: true,
-                fast_length: 1,
-                slow_length: 2,
+                fast_length: 4,
+                slow_length: 8,
+                flat_only_entries: true,
                 ..EmaCrossoverGateConfig::default()
             },
             ..HmaCrossConfig::default()
         };
-        let bars = vec![
-            bar(1, 10.0),
-            bar(2, 10.0),
-            bar(3, 10.0),
-            bar(4, 10.0),
-            bar(5, 10.0),
-            bar(6, 8.0),
-            bar(7, 12.0),
-        ];
+        let bars = (1..=15)
+            .map(|close| bar(close as i64, close as f64))
+            .chain([bar(16, 14.0), bar(17, 15.0)])
+            .collect::<Vec<_>>();
         let flat = config.evaluate(&bars, None);
         assert_eq!(flat.signal, StrategySignal::EnterLong);
         let held = config.evaluate(&bars, Some(PositionSide::Short));
@@ -1411,12 +1434,14 @@ mod tests {
                                      prefix: &[Bar],
                                      update_label: &str| {
             let gate = config.direction_gate.evaluate(prefix);
-            let (expected_buy, expected_sell, gate_hold_reason) = filter_position_entry_signals(
+            let gate_result = filter_position_entry_signals(
                 &config.direction_gate,
                 gate,
                 ungated.effective_buy_signal,
                 ungated.effective_sell_signal,
-                false,
+                None,
+                ungated.fast_hma,
+                ungated.slow_hma,
             );
 
             assert_eq!(hinted.signal, snapshot.signal, "signal at {update_label}");
@@ -1441,18 +1466,18 @@ mod tests {
                 "hold reason at {update_label}"
             );
             assert_eq!(
-                hinted.effective_buy_signal, expected_buy,
+                hinted.effective_buy_signal, gate_result.buy,
                 "gate-filtered buy at {update_label}"
             );
             assert_eq!(
-                hinted.effective_sell_signal, expected_sell,
+                hinted.effective_sell_signal, gate_result.sell,
                 "gate-filtered sell at {update_label}"
             );
 
             (
                 gate.ready && gate.bullish,
                 gate.ready && gate.bearish,
-                gate_hold_reason.is_some(),
+                gate_result.hold_reason.is_some(),
                 hinted.signal != StrategySignal::Hold,
             )
         };

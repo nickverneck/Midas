@@ -1226,14 +1226,24 @@ fn run_prepared_ema_candidate_with_adx_gate(
                 }
             }
         });
-        let (effective_buy, effective_sell, direction_gate_hold_reason) =
-            filter_position_entry_signals(
-                &ema.direction_gate,
-                direction_gate.unwrap_or_default(),
-                effective_buy,
-                effective_sell,
-                current_qty != 0,
-            );
+        let current_side = if current_qty > 0 {
+            Some(crate::strategies::PositionSide::Long)
+        } else if current_qty < 0 {
+            Some(crate::strategies::PositionSide::Short)
+        } else {
+            None
+        };
+        let gate_result = filter_position_entry_signals(
+            &ema.direction_gate,
+            direction_gate.unwrap_or_default(),
+            effective_buy,
+            effective_sell,
+            current_side,
+            trace.fast.get(signal_index).copied(),
+            trace.slow.get(signal_index).copied(),
+        );
+        let effective_buy = gate_result.buy;
+        let effective_sell = gate_result.sell;
         let signal = if effective_buy && current_qty <= 0 {
             Some(1)
         } else if effective_sell && current_qty >= 0 {
@@ -1253,6 +1263,8 @@ fn run_prepared_ema_candidate_with_adx_gate(
             false
         };
         let target_qty = if force_flat_at_window_end {
+            Some(0)
+        } else if gate_result.exit_position {
             Some(0)
         } else {
             signal.map(|direction| direction * strategy.order_qty.max(1))
@@ -1449,7 +1461,9 @@ fn run_prepared_ema_candidate_with_adx_gate(
             bar_index,
             latency_ns,
         );
-        state.last_dispatched_entry_signal = Some(target_qty.signum() as i8);
+        if target_qty != 0 {
+            state.last_dispatched_entry_signal = Some(target_qty.signum() as i8);
+        }
         append_diagnostic(
             &mut state,
             trace,
@@ -1460,7 +1474,9 @@ fn run_prepared_ema_candidate_with_adx_gate(
             strategy,
             Some(target_qty),
             "dispatching",
-            direction_gate_hold_reason.unwrap_or("crossover passed prepared execution gates"),
+            gate_result
+                .hold_reason
+                .unwrap_or("crossover passed prepared execution gates"),
             markov_decision.as_ref(),
             effective_inverted,
             direction_gate,
@@ -2085,14 +2101,27 @@ fn append_diagnostic(
         } else {
             (raw_buy, raw_sell)
         };
-    let (effective_buy, effective_sell, direction_gate_reason) = filter_position_entry_signals(
+    let current_side = if current_qty > 0 {
+        Some(crate::strategies::PositionSide::Long)
+    } else if current_qty < 0 {
+        Some(crate::strategies::PositionSide::Short)
+    } else {
+        None
+    };
+    let gate_result = filter_position_entry_signals(
         &strategy.native_ema.direction_gate,
         direction_gate.unwrap_or_default(),
         effective_buy,
         effective_sell,
-        current_qty != 0,
+        current_side,
+        trace.fast.get(signal_index).copied(),
+        trace.slow.get(signal_index).copied(),
     );
-    let signal = if effective_buy {
+    let effective_buy = gate_result.buy;
+    let effective_sell = gate_result.sell;
+    let signal = if gate_result.exit_position {
+        "Exit Position"
+    } else if effective_buy {
         "Enter Long"
     } else if effective_sell {
         "Enter Short"
@@ -2138,7 +2167,7 @@ fn append_diagnostic(
         target_qty,
         decision: decision.to_string(),
         gate_reason: format_markov_audit(
-            direction_gate_reason.unwrap_or(gate_reason),
+            gate_result.hold_reason.unwrap_or(gate_reason),
             markov,
         ),
         order_action: target_qty.map(|target| {
@@ -2174,7 +2203,7 @@ fn append_diagnostic(
         auxiliary_value: None,
         hold_reason: (signal == "Hold").then(|| {
             format_markov_audit(
-                direction_gate_reason.unwrap_or(gate_reason),
+                gate_result.hold_reason.unwrap_or(gate_reason),
                 markov,
             )
         }),

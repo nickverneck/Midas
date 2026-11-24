@@ -33,6 +33,18 @@ fn target_qty_for_signal_maps_expected_transitions() {
         target_qty_for_signal(StrategySignal::ExitLongOnShortSignal, 2, 1),
         Some(0)
     );
+    assert_eq!(
+        target_qty_for_signal(StrategySignal::ExitPosition, 2, 1),
+        Some(0)
+    );
+    assert_eq!(
+        target_qty_for_signal(StrategySignal::ExitPosition, -2, 1),
+        Some(0)
+    );
+    assert_eq!(
+        target_qty_for_signal(StrategySignal::ExitPosition, 0, 1),
+        None
+    );
 }
 
 #[test]

@@ -333,6 +333,11 @@ impl App {
                     let _ = toggle_bool(&mut gate.flat_only_entries, key);
                 }
             }
+            Focus::EmaDirectionGateExitBlockedCross => {
+                if let Some(gate) = self.native_direction_gate_mut() {
+                    let _ = toggle_bool(&mut gate.exit_on_blocked_cross, key);
+                }
+            }
             Focus::EmaDirectionGateFastLength => {
                 let _ = match self.strategy.native_strategy {
                     NativeStrategyKind::HmaCross => edit_strategy_usize(

@@ -128,6 +128,7 @@ impl App {
                     if direction_gate.enabled {
                         order.extend([
                             Focus::EmaDirectionGateFlatOnly,
+                            Focus::EmaDirectionGateExitBlockedCross,
                             Focus::EmaDirectionGateFastLength,
                             Focus::EmaDirectionGateSlowLength,
                         ]);
@@ -167,6 +168,7 @@ impl App {
                     {
                         order.extend([
                             Focus::EmaDirectionGateFlatOnly,
+                            Focus::EmaDirectionGateExitBlockedCross,
                             Focus::EmaDirectionGateFastLength,
                             Focus::EmaDirectionGateSlowLength,
                         ]);
@@ -202,6 +204,7 @@ impl App {
                     {
                         order.extend([
                             Focus::EmaDirectionGateFlatOnly,
+                            Focus::EmaDirectionGateExitBlockedCross,
                             Focus::EmaDirectionGateFastLength,
                             Focus::EmaDirectionGateSlowLength,
                         ]);

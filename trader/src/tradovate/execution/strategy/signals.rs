@@ -10,6 +10,7 @@ pub(crate) fn target_qty_for_signal(
         StrategySignal::Hold => None,
         StrategySignal::EnterLong => Some(base_qty),
         StrategySignal::EnterShort => Some(-base_qty),
+        StrategySignal::ExitPosition => (current_qty != 0).then_some(0),
         StrategySignal::ExitLongOnShortSignal => {
             if current_qty > 0 {
                 Some(0)
@@ -17,6 +18,28 @@ pub(crate) fn target_qty_for_signal(
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::target_qty_for_signal;
+    use crate::strategies::StrategySignal;
+
+    #[test]
+    fn exit_position_flattens_without_reversing() {
+        assert_eq!(
+            target_qty_for_signal(StrategySignal::ExitPosition, 2, 1),
+            Some(0)
+        );
+        assert_eq!(
+            target_qty_for_signal(StrategySignal::ExitPosition, -2, 1),
+            Some(0)
+        );
+        assert_eq!(
+            target_qty_for_signal(StrategySignal::ExitPosition, 0, 1),
+            None
+        );
     }
 }
 

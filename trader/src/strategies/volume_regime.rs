@@ -940,8 +940,8 @@ mod tests {
     fn directional_ema_gate_is_preserved_by_volume_wrapper_streaming_path() {
         let gate = crate::strategies::ema_crossover_gate::EmaCrossoverGateConfig {
             enabled: true,
-            fast_length: 2,
-            slow_length: 4,
+            fast_length: 4,
+            slow_length: 8,
             ..crate::strategies::ema_crossover_gate::EmaCrossoverGateConfig::default()
         };
         let wrapper = VolumeAdaptiveEmaCrossConfig {
@@ -958,15 +958,10 @@ mod tests {
             ema_gate: EmaOrientationGateConfig::default(),
             adaptive_gate: RegimeAdaptiveGateConfig::default(),
         };
-        let bars = vec![
-            bar(1, 10.0, Some(100.0)),
-            bar(2, 10.0, Some(100.0)),
-            bar(3, 10.0, Some(100.0)),
-            bar(4, 10.0, Some(100.0)),
-            bar(5, 10.0, Some(100.0)),
-            bar(6, 8.0, Some(100.0)),
-            bar(7, 12.0, Some(100.0)),
-        ];
+        let bars = (1..=15)
+            .map(|close| bar(close as i64, close as f64, Some(100.0)))
+            .chain([bar(16, 11.0, Some(100.0)), bar(17, 16.0, Some(100.0))])
+            .collect::<Vec<_>>();
 
         let expected = wrapper.evaluate(&bars, None).ema;
         assert_eq!(expected.signal, StrategySignal::EnterLong);
@@ -997,8 +992,8 @@ mod tests {
                 slow_length: 4,
                 direction_gate: crate::strategies::ema_crossover_gate::EmaCrossoverGateConfig {
                     enabled: true,
-                    fast_length: 2,
-                    slow_length: 4,
+                    fast_length: 4,
+                    slow_length: 8,
                     ..crate::strategies::ema_crossover_gate::EmaCrossoverGateConfig::default()
                 },
                 ..HmaCrossConfig::default()
@@ -1010,15 +1005,10 @@ mod tests {
             ema_gate: EmaOrientationGateConfig::default(),
             adaptive_gate: RegimeAdaptiveGateConfig::default(),
         };
-        let bars = vec![
-            bar(1, 10.0, Some(100.0)),
-            bar(2, 10.0, Some(100.0)),
-            bar(3, 10.0, Some(100.0)),
-            bar(4, 10.0, Some(100.0)),
-            bar(5, 10.0, Some(100.0)),
-            bar(6, 8.0, Some(100.0)),
-            bar(7, 12.0, Some(100.0)),
-        ];
+        let bars = (1..=15)
+            .map(|close| bar(close as i64, close as f64, Some(100.0)))
+            .chain([bar(16, 14.0, Some(100.0)), bar(17, 15.0, Some(100.0))])
+            .collect::<Vec<_>>();
 
         let expected = wrapper.evaluate(&bars, None).hma.signal;
         assert_eq!(expected, StrategySignal::EnterLong);

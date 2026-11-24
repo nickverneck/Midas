@@ -543,18 +543,26 @@ impl EmaCrossConfig {
         if self.inverted {
             std::mem::swap(&mut buy_signal, &mut sell_signal);
         }
-        let (buy_signal, sell_signal, gate_hold_reason) = filter_position_entry_signals(
+        let gate_result = filter_position_entry_signals(
             &self.direction_gate,
             self.direction_gate.evaluate(bars),
             buy_signal,
             sell_signal,
-            current_side.is_some(),
+            current_side,
+            Some(curr_fast),
+            Some(curr_slow),
         );
+        let buy_signal = gate_result.buy;
+        let sell_signal = gate_result.sell;
 
-        let signal = resolve_signal(buy_signal, sell_signal, current_side);
+        let signal = if gate_result.exit_position {
+            StrategySignal::ExitPosition
+        } else {
+            resolve_signal(buy_signal, sell_signal, current_side)
+        };
         let hold_reason = if signal != StrategySignal::Hold {
             None
-        } else if let Some(reason) = gate_hold_reason {
+        } else if let Some(reason) = gate_result.hold_reason {
             Some(reason)
         } else if buy_signal && current_side == Some(PositionSide::Long) {
             Some("buy_cross_already_long")
@@ -842,17 +850,25 @@ impl EmaCrossConfig {
         if self.inverted {
             std::mem::swap(&mut buy_signal, &mut sell_signal);
         }
-        let (buy_signal, sell_signal, gate_hold_reason) = filter_position_entry_signals(
+        let gate_result = filter_position_entry_signals(
             &self.direction_gate,
             direction_gate.unwrap_or_default(),
             buy_signal,
             sell_signal,
-            current_side.is_some(),
+            current_side,
+            Some(curr_fast),
+            Some(curr_slow),
         );
-        let signal = resolve_signal(buy_signal, sell_signal, current_side);
+        let buy_signal = gate_result.buy;
+        let sell_signal = gate_result.sell;
+        let signal = if gate_result.exit_position {
+            StrategySignal::ExitPosition
+        } else {
+            resolve_signal(buy_signal, sell_signal, current_side)
+        };
         let hold_reason = if signal != StrategySignal::Hold {
             None
-        } else if let Some(reason) = gate_hold_reason {
+        } else if let Some(reason) = gate_result.hold_reason {
             Some(reason)
         } else if buy_signal && current_side == Some(PositionSide::Long) {
             Some("buy_cross_already_long")
@@ -1171,11 +1187,12 @@ mod tests {
                 enabled: true,
                 fast_length: 3,
                 slow_length: 5,
+                flat_only_entries: true,
                 ..EmaCrossoverGateConfig::default()
             },
             ..EmaCrossConfig::default()
         };
-        let bearish_execution_but_bullish_gate = [10.0, 11.0, 12.0, 13.0, 14.0, 12.0]
+        let bearish_execution_but_bullish_gate = [10.0, 12.0, 14.0, 16.0, 18.0, 20.0, 19.0]
             .into_iter()
             .enumerate()
             .map(|(index, close)| bar(index as i64 + 1, close))
@@ -1249,6 +1266,35 @@ mod tests {
         assert_eq!(actual.effective_buy_signal, expected.effective_buy_signal);
         assert_eq!(actual.effective_sell_signal, expected.effective_sell_signal);
         assert_eq!(actual.hold_reason, expected.hold_reason);
+    }
+
+    #[test]
+    fn blocked_opposite_cross_option_flattens_without_reversing() {
+        let config = EmaCrossConfig {
+            fast_length: 1,
+            slow_length: 2,
+            direction_gate: EmaCrossoverGateConfig {
+                enabled: true,
+                fast_length: 3,
+                slow_length: 5,
+                exit_on_blocked_cross: true,
+                ..EmaCrossoverGateConfig::default()
+            },
+            ..EmaCrossConfig::default()
+        };
+        let bars = [10.0, 12.0, 14.0, 16.0, 18.0, 20.0, 19.0]
+            .into_iter()
+            .enumerate()
+            .map(|(index, close)| bar(index as i64 + 1, close))
+            .collect::<Vec<_>>();
+
+        let exit = config.evaluate(&bars, Some(PositionSide::Long));
+        assert!(exit.raw_sell_signal);
+        assert!(!exit.effective_sell_signal);
+        assert_eq!(exit.signal, StrategySignal::ExitPosition);
+
+        let flat = config.evaluate(&bars, None);
+        assert_eq!(flat.signal, StrategySignal::Hold);
     }
 
     #[test]

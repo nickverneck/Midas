@@ -354,6 +354,13 @@ impl App {
                             ));
                             lines.push(styled_line(
                                 format!(
+                                    "Exit on Opposite Cross Blocked by Gate: {}",
+                                    bool_label(gate.exit_on_blocked_cross)
+                                ),
+                                self.focus == Focus::EmaDirectionGateExitBlockedCross,
+                            ));
+                            lines.push(styled_line(
+                                format!(
                                     "Gate Fast EMA Length: {}",
                                     self.strategy_numeric_value(
                                         Focus::EmaDirectionGateFastLength,

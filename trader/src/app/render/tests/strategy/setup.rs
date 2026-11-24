@@ -224,9 +224,14 @@ fn volume_cross_direction_gate_controls_are_keyboard_focusable_and_rendered() {
             .iter()
             .position(|focus| *focus == Focus::EmaDirectionGateFlatOnly)
             .expect("flat-only entry toggle should be keyboard-focusable");
+        let exit_blocked_index = order
+            .iter()
+            .position(|focus| *focus == Focus::EmaDirectionGateExitBlockedCross)
+            .expect("blocked-cross exit toggle should be keyboard-focusable");
         assert!(
             enabled_index < flat_only_index
-                && flat_only_index < fast_index
+                && flat_only_index < exit_blocked_index
+                && exit_blocked_index < fast_index
                 && fast_index < slow_index
         );
 
@@ -239,7 +244,8 @@ fn volume_cross_direction_gate_controls_are_keyboard_focusable_and_rendered() {
         let lines = app.strategy_setup_lines();
         for label in [
             "EMA Direction Gate: on",
-            "Only Enter When Flat: on",
+            "Only Enter When Flat: off",
+            "Exit on Opposite Cross Blocked by Gate: off",
             "Gate Fast EMA Length: 4",
             "Gate Slow EMA Length: 8",
         ] {
@@ -249,11 +255,18 @@ fn volume_cross_direction_gate_controls_are_keyboard_focusable_and_rendered() {
             );
         }
         app.focus = Focus::EmaDirectionGateFlatOnly;
-        app.handle_strategy_key(key(KeyCode::Left), &cmd_tx);
+        app.handle_strategy_key(key(KeyCode::Right), &cmd_tx);
         assert!(
-            !app.native_direction_gate()
+            app.native_direction_gate()
                 .expect("volume gate")
                 .flat_only_entries
+        );
+        app.focus = Focus::EmaDirectionGateExitBlockedCross;
+        app.handle_strategy_key(key(KeyCode::Right), &cmd_tx);
+        assert!(
+            app.native_direction_gate()
+                .expect("volume gate")
+                .exit_on_blocked_cross
         );
         assert_focused_line_visible(&lines, Rect::new(0, 0, 120, 30));
     }

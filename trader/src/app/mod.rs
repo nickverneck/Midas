@@ -206,6 +206,7 @@ enum Focus {
     EmaInverted,
     EmaDirectionGateEnabled,
     EmaDirectionGateFlatOnly,
+    EmaDirectionGateExitBlockedCross,
     EmaDirectionGateFastLength,
     EmaDirectionGateSlowLength,
     EmaTakeProfitTicks,

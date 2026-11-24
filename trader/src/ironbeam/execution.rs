@@ -927,6 +927,7 @@ pub(super) fn target_qty_for_signal(
         StrategySignal::Hold => None,
         StrategySignal::EnterLong => Some(base_qty),
         StrategySignal::EnterShort => Some(-base_qty),
+        StrategySignal::ExitPosition => (current_qty != 0).then_some(0),
         StrategySignal::ExitLongOnShortSignal => {
             if current_qty > 0 {
                 Some(0)
