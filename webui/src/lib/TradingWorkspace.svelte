@@ -12,15 +12,16 @@
  import { RequestEpoch } from '$lib/request-epoch';
  import { createChartEx, defaultHorzScaleBehavior, CandlestickSeries, ColorType, type IChartApi, type UTCTimestamp } from 'lightweight-charts';
  import Papa from 'papaparse';
- import { Activity, BarChart3, Bookmark, ChevronDown, Clock3, Database, FileUp, Play, SlidersHorizontal, Trash2, Upload, RefreshCw } from 'lucide-svelte';
+ import { Activity, BarChart3, Bookmark, ChevronDown, Play, SlidersHorizontal, Trash2, Upload, RefreshCw } from 'lucide-svelte';
  type Candle={time:UTCTimestamp;open:number;high:number;low:number;close:number}; type Saved={id:number;name:string;symbol:string;timeframe:string;barType:string;strategy:string;ha:boolean;updated:string};
  type Series={input:'server_bars'|'raw_ticks';bar_type:{kind:'minute'|'second'|'tick'|'volume'|'range';value:number};candle_mode:'standard'|'heikin_ashi'};
  type Dataset={id:string;display_name:string;provider:string;environment:string;instrument:{symbol?:string;name?:string;[key:string]:unknown};coverage:Record<string,unknown>;source_status:string;series:Series[]};
  type Catalog={datasets:Dataset[];warnings:string[]}; type CacheBar={timestamp_ns:string;open:number;high:number;low:number;close:number;volume:number|null}; type CachePage={dataset_id:string;series:Series;source_status:string;offset:number;limit:number;total:number;bars:CacheBar[]};
  type Sweep={id:string;name:string;sweepId:string;datasetViewId?:string}; type StrategyJob={id:string;operation:'validate'|'run'|'rank'|'lua-validate'|'lua-run';sweepId:string;status:'queued'|'running'|'complete'|'failed'|'cancelled';createdAt:string;updatedAt:string;progress?:unknown;result?:unknown;error?:string;metric?:string}; type StrategyCatalog={sweeps:Sweep[];jobs:StrategyJob[]};
- let activePanel: 'data' | 'strategy' | 'results' = 'data'; let showTools=false; let showAnalysis=false; let chartEl:HTMLDivElement; let chart:IChartApi|undefined; let candleSeries:any; let chartSource=''; let raw:Candle[]=[]; let chartTimestampLabels=new Map<number,string>(); let csvName=''; let csvError=''; let symbol='—'; let timeframe='5 min'; let barType='Time bars'; let strategy='EMA crossover'; let source='Upload CSV'; let saved:Saved[]=[]; let configName='Untitled workspace'; let toast=''; let showSaved=false; let heikin=false;
+ let activePanel: 'strategy' | 'results' = 'strategy'; let showTools=false; let showAnalysis=false; let chartEl:HTMLDivElement; let chart:IChartApi|undefined; let candleSeries:any; let chartSource=''; let raw:Candle[]=[]; let chartTimestampLabels=new Map<number,string>(); let csvName=''; let csvError=''; let symbol='—'; let timeframe='5 min'; let barType='Time bars'; let strategy='EMA crossover'; let source='Upload CSV'; let saved:Saved[]=[]; let configName='Untitled workspace'; let toast=''; let showSaved=false; let heikin=false;
  let toolsDialog: HTMLDialogElement | undefined;
  let analysisDialog: HTMLDialogElement | undefined;
+ let providerDialog: HTMLDialogElement | undefined;
  let catalog:Dataset[]=[]; let catalogWarnings:string[]=[]; let catalogError=''; let catalogRequest=0; let cacheLoading=false; let cacheError=''; let cacheStatus=''; let cacheDatasetId=''; let cacheSeriesKey=''; let rawBarValue=1; let cachePageCount=0; let cacheTotal=0; let restoredWithoutData=false; let cacheRequest=0;
  let sweeps:Sweep[]=[]; let strategyJobs:StrategyJob[]=[]; let strategyError=''; let strategyLoading=false; let strategySweepId=''; let strategySearch=''; let strategyMetric='robustness'; let selectedRunJobId=''; let selectedHistoryJobId=''; let strategyBusy=false; let strategyActionError=''; let strategyPoll=0;
  type LiveBar={ts_ns:string;open:number;high:number;low:number;close:number;volume?:number}; type ProviderSnapshot={connection_status:string;chart_freshness:string;contract:string;bar_kind:string;bar_value:number;bars:LiveBar[];fidelity:string;broker_source:string;observed_at:string|null;latest_bar_ts_ns:string|null}; let providerBars:LiveBar[]=[]; let providerError=''; let providerMeta=''; let providerStatus='ended'; let liveBars:LiveBar[]=[]; let liveError=''; let liveStatus='disconnected'; let liveUpdatedAt=0; let liveNow=Date.now(); let livePoll=0; let liveBusy=false; const liveEpoch=new RequestEpoch(); let liveAbort:AbortController|undefined;
@@ -53,6 +54,9 @@
  function invalidateLive(){liveEpoch.invalidate();liveAbort?.abort();liveAbort=undefined;liveBusy=false}
  async function refreshLive(){if(source!=='Live engine'||liveBusy)return;const generation=liveEpoch.capture();liveBusy=true;const controller=new AbortController();liveAbort=controller;const timeout=window.setTimeout(()=>controller.abort(),3500);try{const response=await fetch('/api/live-market',{cache:'no-store',signal:controller.signal});const body=await response.json();if(!liveEpoch.isCurrent(generation)||source!=='Live engine')return;if(!response.ok)throw new Error(typeof body.error==='string'?body.error:`Live market request failed (${response.status}).`);if(body.source!=='engine_market_snapshot'||!Array.isArray(body.bars))throw new Error('The live market API returned an invalid snapshot.');const next:LiveBar[]=[];const labels=new Map<number,string>();for(const b of body.bars){if(typeof b.ts_ns!=='string'||! /^-?\d+$/.test(b.ts_ns)||![b.open,b.high,b.low,b.close].every(Number.isFinite)||b.high<b.low)throw new Error('The engine snapshot contains an invalid bar.');labels.set(next.length,nsLabel(b.ts_ns));next.push(b)}liveBars=next;chartTimestampLabels=labels;liveStatus='connected';liveError='';liveUpdatedAt=Date.now();liveNow=liveUpdatedAt;symbol=body.contract??'Live engine market';timeframe='Live engine snapshot';barType='Engine market bars'}catch(e){if(liveEpoch.isCurrent(generation)&&source==='Live engine'){liveStatus='disconnected';liveError=e instanceof Error?e.message:'Unable to read live market data.'}}finally{window.clearTimeout(timeout);if(liveEpoch.isCurrent(generation)){if(liveAbort===controller)liveAbort=undefined;liveBusy=false}}}
  function chooseLive(){invalidateLive();cacheRequest++;cacheLoading=false;raw=[];liveBars=[];liveError='';liveUpdatedAt=0;source='Live engine';void refreshLive()}
+ function sourceChanged(){if(source!=='Stored cache')catalogRequest++;if(source!=='Provider snapshot')closeProviderDialog();if(source==='Live engine')chooseLive();else if(source==='Stored cache')void selectCacheSource();else if(source==='Provider snapshot'){invalidateLive();cacheRequest++;raw=[];liveBars=[];providerBars=[];providerError='';providerStatus='ended';openProviderDialog()}else{invalidateLive();cacheRequest++;cacheLoading=false;raw=[];liveBars=[];cacheError='';cacheStatus='';restoredWithoutData=false}}
+ function openProviderDialog(){if(providerDialog&&!providerDialog.open)providerDialog.showModal()}
+ function closeProviderDialog(){if(providerDialog?.open)providerDialog.close()}
  function ingest(file:File){chartTimestampLabels=new Map();cacheRequest++;cacheLoading=false;restoredWithoutData=false;source='Upload CSV';cacheStatus='';cacheError='';csvError='';csvName=file.name;Papa.parse<Record<string,string>>(file,{header:true,skipEmptyLines:true,complete:({data,meta})=>{const hs=meta.fields??[];const col=(names:string[])=>hs.find(x=>names.includes(x.trim().toLowerCase()));const t=col(['time','timestamp','datetime','date']),o=col(['open']),h=col(['high']),l=col(['low']),c=col(['close']);if(!t||!o||!h||!l||!c){csvError='CSV needs timestamp/date plus open, high, low and close columns.';raw=[];return}const rows=new Map<number,Candle>();let duplicates=0;for(const r of data){const time=epoch(r[t]??''),open=Number(r[o]),high=Number(r[h]),low=Number(r[l]),close=Number(r[c]);if(time===null||![open,high,low,close].every(Number.isFinite)||high<low)continue;if(rows.has(time)){duplicates++;continue}rows.set(time,{time:time as UTCTimestamp,open,high,low,close})}raw=[...rows.values()].sort((a,b)=>Number(a.time)-Number(b.time));if(duplicates){raw=[];csvError=`${duplicates} CSV row${duplicates===1?'':'s'} share a chart timestamp. The chart requires unique second-level timestamps, so this file was not charted.`}else if(!raw.length)csvError='No valid OHLC rows found in this file.';else symbol=file.name.replace(/\.[^.]+$/,'').toUpperCase()},error:e=>csvError=e.message})}
  async function readJson<T>(response:Response):Promise<T>{const body=await response.text();let parsed:unknown;try{parsed=JSON.parse(body)}catch{throw new Error('The chart cache bridge returned invalid JSON.')}if(!response.ok){const message=(parsed as {error?:unknown})?.error;throw new Error(typeof message==='string'?message:`Chart cache request failed (${response.status}).`)}return parsed as T}
  async function readStrategyJson<T>(response:Response):Promise<T>{const body=await response.text();let parsed:unknown;try{parsed=JSON.parse(body)}catch{throw new Error('The local strategy API returned invalid JSON.')}if(!response.ok){const message=(parsed as {error?:unknown})?.error;throw new Error(typeof message==='string'?message:`Strategy request failed (${response.status}).`)}return parsed as T}
@@ -89,40 +93,132 @@
 		<div class="content">
 			{#if showSaved}<section class="saved"><div class="saved-head"><div><b>Saved workspaces</b><p>Stored in this browser on this device.</p></div><button class="icon" aria-label="Close" onclick={()=>showSaved=false}>×</button></div>{#if !saved.length}<div class="empty-saved">No saved workspaces yet. Save this setup to return later.</div>{:else}{#each saved as x}<div class="saved-item"><button class="saved-name" onclick={()=>restore(x)}><b>{x.name}</b><span>{x.symbol} · {x.timeframe} · {x.strategy}</span></button><small>{x.updated}</small><button class="icon" aria-label="Delete saved workspace" onclick={()=>removeSaved(x.id)}><Trash2 size={15}/></button></div>{/each}{/if}</section>{/if}
 
-			<div class="grid">
-				<section class="panel chart-panel"><div class="chart-head"><div><div class="kicker">MARKET VIEW</div><div class="instrument"><strong>{symbol==='—'?'No instrument selected':symbol}</strong><span class="pill">{source==='Live engine'?(liveBars.length?liveBars.length.toLocaleString()+' bars':liveBusy?'Connecting…':'Awaiting live data'):source==='Provider snapshot'?(providerBars.length?providerBars.length.toLocaleString()+' bars':'Awaiting provider snapshot'):raw.length?raw.length.toLocaleString()+' bars':cacheLoading?'Loading…':'Awaiting data'}</span></div></div><div class="chart-tools">{#if source==='Live engine'}<button class="btn secondary" onclick={()=>void refreshLive()} disabled={liveBusy}><RefreshCw size={13}/> Refresh</button>{/if}<label class="select-wrap" title="Series shown from selected data"><Clock3 size={14}/><span>{timeframe}</span></label></div></div><div class="chart-meta"><i class:offline={source==='Live engine'&&liveStatus!=='connected'}></i><b>{source==='Live engine'?`Live engine · ${liveStatus}`:source==='Provider snapshot'?`Provider stream · ${providerStatus}`:barType}</b><span>·</span>{source==='Provider snapshot'?`${providerMeta}${providerError?` · ${providerError}`:''}`:source==='Live engine'?`Broker: not reported · Chart freshness: unknown · ${liveUpdatedAt?`Observer updated ${Math.max(0,Math.floor((liveNow-liveUpdatedAt)/1000))}s ago${liveStale?' · stale':''}`:'No successful observer response'}${liveError?` · ${liveError}`:''}`:source==='Stored cache'?cacheStatus||'Stored cache series':csvName||'Upload OHLC data to inspect bars'}</div><div class="chart-stage" bind:this={chartEl}>{#if source==='Live engine'?!liveBars.length:source==='Provider snapshot'?!providerBars.length:!raw.length}<div class="chart-empty"><div class="empty-icon"><BarChart3 size={23}/></div><strong>{source==='Live engine'?(liveBusy?'Connecting to engine…':liveError?'Live market unavailable':'Waiting for engine market snapshot'):source==='Provider snapshot'?providerStatus==='connecting'?'Connecting to provider…':providerError?'Provider market unavailable':'Start the provider stream':cacheLoading?'Loading stored bars…':cacheError?'Stored bars unavailable':restoredWithoutData?'Workspace settings restored':'Your chart will appear here'}</strong><span>{source==='Provider snapshot'?'Use Start stream in the provider panel. Provider authentication occurs only after that explicit request.':source==='Live engine'?(liveError||'The observer reads the already subscribed engine market snapshot. It sends no commands and does not simulate data.'):cacheError||csvError||(restoredWithoutData?'Saved workspaces keep settings only. Select a data source and dataset or reload the CSV.':source==='Stored cache'?'Choose an available stored dataset and series. No sample market data is shown.':'Upload your own OHLC data. No sample market data is shown.')}</span>{#if source==='Upload CSV'}<label class="btn upload"><Upload size={15}/> Choose CSV<input type="file" accept=".csv,text/csv" onchange={loadFile}/></label>{/if}</div>{/if}</div><div class="chart-foot"><span><i></i>{source==='Provider snapshot'?(providerBars.length?`Provider stream · ${providerStatus} · freshness unknown`:`Provider stream ${providerStatus}`):source==='Live engine'?(liveBars.length?`Engine snapshot · ${liveStale?'stale':'observer current'} · broker freshness unknown`:liveStatus==='connected'?'Engine connected · no bars in snapshot':'Engine disconnected'):raw.length?(source==='Stored cache'?'Stored cache bars':'CSV loaded locally'):cacheLoading?'Reading stored cache':cacheError?'Stored cache error':'No bars loaded'}</span><span><a href="https://www.tradingview.com/" target="_blank" rel="noreferrer">Lightweight Charts™ by TradingView</a></span></div></section>
-				<aside class="panel setup" id="market-setup" aria-label="Backtest setup">
-					<div class="panel-title">
-						<div><div class="kicker">BACKTEST WORKSPACE</div><h2>{activePanel === 'data' ? 'Market data' : activePanel === 'strategy' ? 'Strategy' : 'Results'}</h2></div>
-						<div class="panel-actions">
-							<button class="btn secondary" type="button" aria-label="Save current workspace" title="Save current workspace" onclick={save}><Bookmark size={14}/> Save</button>
-							<button class="btn secondary saved-trigger" type="button" onclick={() => showSaved = !showSaved}>Saved <span class="count">{saved.length}</span></button>
-						</div>
-					</div>
-					<nav class="panel-tabs" aria-label="Backtest setup">
-						<button class:active={activePanel === 'data'} type="button" aria-pressed={activePanel === 'data'} onclick={() => activePanel = 'data'}>Data</button>
-						<button class:active={activePanel === 'strategy'} type="button" aria-pressed={activePanel === 'strategy'} onclick={() => activePanel = 'strategy'}>Strategy</button>
-						<button class:active={activePanel === 'results'} type="button" aria-pressed={activePanel === 'results'} onclick={() => activePanel = 'results'}>Results</button>
-					</nav>
-					<div class="panel-body">
-						{#if activePanel === 'data'}
-							<div class="panel-intro"><strong>Choose a chart source</strong><span>Use a local CSV, stored bars, or an explicitly started market stream.</span></div>
-							<div class="label">Data source</div><div class="select-box"><Database size={15}/><select bind:value={source} aria-label="Data source" onchange={()=>{if(source!=='Stored cache')catalogRequest++;if(source==='Live engine')chooseLive();else if(source==='Stored cache')void selectCacheSource();else if(source==='Provider snapshot'){invalidateLive();cacheRequest++;raw=[];liveBars=[];providerBars=[];providerError='';providerStatus='ended';}else{invalidateLive();cacheRequest++;cacheLoading=false;raw=[];liveBars=[];cacheError='';cacheStatus='';restoredWithoutData=false}}}><option>Upload CSV</option><option>Stored cache</option><option>Live engine</option><option>Provider snapshot</option></select><ChevronDown size={13}/></div>{#if source==='Upload CSV'}<label class="drop"><FileUp size={18}/><span><b>{csvName||'Choose a local CSV file'}</b><small>Timestamp and OHLC columns</small></span><input type="file" accept=".csv,text/csv" onchange={loadFile}/></label>{:else if source==='Stored cache'}<div class="cache-controls"><div class="label">Stored dataset</div><div class="select-box"><select bind:value={cacheDatasetId} aria-label="Stored dataset" disabled={cacheLoading||!catalog.length} onchange={datasetChanged}><option value="">{catalogError?'Catalog unavailable':catalog.length?'Choose a dataset':'No stored datasets found'}</option>{#each catalog as d}<option value={d.id}>{d.display_name} · {d.instrument.symbol??d.instrument.name??'Instrument'} · {d.source_status}</option>{/each}</select><ChevronDown size={13}/></div>{#if selectedDataset()}<div class="label series-label">Available series</div><div class="select-box"><select bind:value={cacheSeriesKey} aria-label="Available stored series" disabled={cacheLoading} onchange={seriesChanged}>{#each selectedDataset()?.series??[] as item}<option value={seriesKey(item)}>{seriesLabel(item)}</option>{/each}</select><ChevronDown size={13}/></div>{#if activeSeries?.input==='raw_ticks'}<div class="label">Raw bar value</div><div class="select-box"><input class="raw-value" type="number" min="1" max="1000000" step="1" bind:value={rawBarValue} aria-label="Raw bar value" disabled={cacheLoading} onchange={rawValueChanged}/></div><small class="cache-message">Whole number from 1 to 1,000,000</small>{/if}{/if}{#if cacheLoading}<small class="cache-message">Loading pages from stored cache…</small>{/if}{#if cacheError}<small class="error">{cacheError}</small>{/if}{#if catalogError}<small class="error">{catalogError}</small>{/if}{#if catalogWarnings.length}<small class="cache-message">{catalogWarnings.length} cache catalog warning{catalogWarnings.length===1?'':'s'}.</small>{/if}</div>{:else if source==='Provider snapshot'}<StandaloneMarketSource on:snapshot={showProviderSnapshot} on:state={showProviderState}/>{:else}<div class="note"><Activity size={14}/><span>Reads the currently subscribed engine chart. Broker identity and chart freshness are not reported by the engine.</span></div>{/if}<div class="field-row"><div><div class="label">Bar series</div><div class="select-box"><span>{source==='Live engine'?'Engine subscribed series':source==='Provider snapshot'?providerBars.length?`${providerBars.length} provider bars`:'No provider bars':source==='Stored cache'?(activeSeries?seriesLabel(activeSeries,activeSeries.input==='raw_ticks'?rawBarValue:activeSeries.bar_type.value):'Select a series'):csvName?'CSV time bars':'No CSV bars loaded'}</span></div></div><div><div class="label">Price transform</div><div class="select-box"><select bind:value={heikin} aria-label="Price transform" disabled={source!=='Upload CSV'}><option value={false}>Standard OHLC</option><option value={true}>Heikin Ashi</option></select><ChevronDown size={13}/></div></div></div><div class="ha-note">{source==='Live engine'?'The engine controls the current bar series and price transform.':source==='Stored cache'?'Stored series use the exact OHLC or Heikin Ashi variant listed above.':'Heikin Ashi is a chart-only transform of uploaded bars.'}</div><div class="divider"></div>
-						{:else if activePanel === 'strategy'}
-							<div class="panel-intro"><strong>Prepare an offline replay</strong><span>Choose an existing native spec, then validate it or run it on its configured dataset.</span></div>
-							<div class="kicker">NATIVE REPLAY SPECS</div><div class="note"><Activity size={14}/><span>Only existing native JSON sweep specs are listed. Runs use the selected spec’s dataset and local offline replay; uploaded chart data is not passed to the strategy engine.</span></div>{#if strategyError}<small class="error">{strategyError}</small>{/if}<div class="label">Existing sweep spec · {sweeps.length.toLocaleString()} available</div><input class="strategy-search" type="search" bind:value={strategySearch} placeholder="Search name, sweep ID, or dataset…" aria-label="Search native sweep specs" disabled={strategyLoading||!sweeps.length||!!activeJob}/><small class="cache-message">{filteredSweeps.length.toLocaleString()} matches{filteredSweeps.length>100?' · showing first 100; refine search':''}</small><div class="select-box"><select bind:value={strategySweepId} aria-label="Existing native sweep spec" disabled={strategyLoading||!sweeps.length||!!activeJob}><option value="">{strategyLoading?'Loading native specs…':sweeps.length?'Select an existing sweep spec':'No supported native specs found'}</option>{#each visibleSweeps as item (item.id)}<option value={item.id}>{item.name} · {item.sweepId}{item.id===strategySweepId&&!filteredSweeps.some(x=>x.id===item.id)&&searchNeedle?' · current selection':''}</option>{/each}</select><ChevronDown size={13}/></div>{#if selectedSweep}<small class="cache-message">Dataset view: {selectedSweep.datasetViewId??'not reported'}</small>{/if}<div class="strategy-actions"><button class="btn secondary" onclick={()=>submitStrategy('validate')} disabled={strategyBusy||!!activeJob||!strategySweepId}><Activity size={14}/> Validate</button><button class="btn primary" onclick={()=>submitStrategy('run')} disabled={strategyBusy||!!activeJob||!strategySweepId}><Play size={14} fill="currentColor"/> Run replay</button></div>{#if activeJob}<div class="strategy-status"><div><b>{activeJob?.operation==='run'||activeJob?.operation==='lua-run'?'Replay':activeJob?.operation==='validate'||activeJob?.operation==='lua-validate'?'Validation':'Ranking'} {activeJob?.status}</b><button class="btn danger" onclick={cancelStrategy} disabled={strategyBusy}>Cancel</button></div><ReplayJobProgress progress={activeJob.progress} jobStatus={activeJob.status} jobError={activeJob.error}/></div>{/if}{#if strategyActionError}<small class="error">{strategyActionError}</small>{/if}
-				<button class="btn secondary full-width" type="button" onclick={openTools}><SlidersHorizontal size={14}/> Sweep and script editors</button>
-						{:else}
-							<div class="panel-intro"><strong>Replay output</strong><span>Inspect completed runs, rank candidates, or open the detailed analysis.</span></div>
-							{#if selectedRun}<div class="label">Completed run · {completedRuns.length.toLocaleString()} available</div><div class="select-box"><select bind:value={selectedRunJobId} aria-label="Completed strategy run">{#each completedRuns as run (run.id)}<option value={run.id}>{run.sweepId} · {new Date(run.updatedAt).toLocaleString()} · {run.id.slice(0,8)}</option>{/each}</select><ChevronDown size={13}/></div><div class="rank-controls"><div class="select-box"><select bind:value={strategyMetric} aria-label="Ranking metric">{#each rankMetrics as metric}<option value={metric}>{metric}</option>{/each}</select><ChevronDown size={13}/></div><button class="btn secondary" onclick={()=>submitStrategy('rank')} disabled={strategyBusy||!!activeJob}><BarChart3 size={14}/> Rank selected run</button></div>{/if}
-							{#if !selectedRun}<div class="empty-panel">Run a replay to populate results and ranking controls.</div>{/if}
-				<button class="btn secondary full-width" type="button" onclick={openAnalysis} disabled={!displayRun && !historyJobs.length}><BarChart3 size={14}/> Open job history and analysis{#if historyJobs.length}<span class="count">{historyJobs.length}</span>{/if}</button>
-						{/if}
-					</div>
-				</aside>
+		<div class="grid workspace-grid" class:has-active-job={!!activeJob}>
+	<section class="panel chart-panel">
+		<div class="chart-head">
+			<div class="chart-heading">
+				<div class="kicker">MARKET VIEW</div>
+				<div class="instrument">
+					<strong>{symbol === '—' ? 'No instrument selected' : symbol}</strong>
+					<span class="pill">{source === 'Live engine' ? (liveBars.length ? `${liveBars.length.toLocaleString()} bars` : liveBusy ? 'Connecting…' : 'Awaiting live data') : source === 'Provider snapshot' ? (providerBars.length ? `${providerBars.length.toLocaleString()} bars` : 'Awaiting provider snapshot') : raw.length ? `${raw.length.toLocaleString()} bars` : cacheLoading ? 'Loading…' : 'Awaiting data'}</span>
+				</div>
+			</div>
+			<div class="chart-tools market-actions">
+				<label class="compact-control source-control">
+					<span>Source</span>
+					<select bind:value={source} aria-label="Market data source" onchange={sourceChanged}>
+						<option value="Upload CSV">CSV upload</option>
+						<option value="Stored cache">Stored data</option>
+						<option value="Live engine">Live engine</option>
+						<option value="Provider snapshot">Provider stream</option>
+					</select>
+				</label>
+				{#if source === 'Upload CSV'}
+					<label class="btn secondary upload-control"><Upload size={14}/>{csvName || 'Upload CSV'}<input type="file" accept=".csv,text/csv" onchange={loadFile}/></label>
+				{:else if source === 'Live engine'}
+					<button class="btn secondary" type="button" onclick={() => void refreshLive()} disabled={liveBusy}><RefreshCw size={13}/>Refresh</button>
+				{:else if source === 'Provider snapshot'}
+					<button class="btn secondary" type="button" onclick={openProviderDialog}>Provider controls</button>
+				{/if}
+				<button class="btn secondary save-compact" type="button" aria-label="Save current workspace" title="Save current workspace" onclick={save}><Bookmark size={14}/>Save</button>
+				<button class="btn secondary saved-trigger" type="button" onclick={() => showSaved = !showSaved}>Saved <span class="count">{saved.length}</span></button>
 			</div>
 		</div>
+		<div class="market-toolbar">
+			{#if source === 'Stored cache'}
+				<label class="compact-control dataset-control">
+					<span>Instrument / dataset</span>
+					<select bind:value={cacheDatasetId} aria-label="Stored dataset" disabled={cacheLoading || !catalog.length} onchange={datasetChanged}>
+						<option value="">{catalogError ? 'Catalog unavailable' : catalog.length ? 'Choose a dataset' : 'No stored datasets found'}</option>
+						{#each catalog as d}
+							<option value={d.id}>{d.instrument.symbol ?? d.instrument.name ?? d.display_name} · {d.display_name} · {d.source_status}</option>
+						{/each}
+					</select>
+				</label>
+				{#if selectedDataset()}
+					<label class="compact-control series-control">
+						<span>Series</span>
+						<select bind:value={cacheSeriesKey} aria-label="Available stored series" disabled={cacheLoading} onchange={seriesChanged}>
+							{#each selectedDataset()?.series ?? [] as item}
+								<option value={seriesKey(item)}>{seriesLabel(item)}</option>
+							{/each}
+						</select>
+					</label>
+				{/if}
+				{#if activeSeries?.input === 'raw_ticks'}
+					<label class="compact-control raw-value-control"><span>Bar size</span><input class="raw-value" type="number" min="1" max="1000000" step="1" bind:value={rawBarValue} aria-label="Raw bar value" disabled={cacheLoading} onchange={rawValueChanged}/></label>
+				{/if}
+				<div class="market-note">{#if cacheLoading}Loading stored bars…{:else if cacheError}<span class="error">{cacheError}</span>{:else if catalogError}<span class="error">{catalogError}</span>{:else if catalogWarnings.length}<span>{catalogWarnings.length} cache catalog warning{catalogWarnings.length === 1 ? '' : 's'}.</span>{:else}<span>Choose an instrument and its stored bar series.</span>{/if}</div>
+			{:else if source === 'Upload CSV'}
+				<label class="compact-control symbol-control"><span>Instrument</span><input bind:value={symbol} aria-label="Instrument symbol" placeholder="e.g. ES" maxlength="24" /></label>
+				<label class="compact-control transform-control"><span>Price transform</span><select bind:value={heikin} aria-label="Price transform"><option value={false}>Standard OHLC</option><option value={true}>Heikin Ashi</option></select></label>
+				{#if csvError}<div class="market-note error" role="status">{csvError}</div>{:else}<div class="market-note">{csvName ? 'CSV bars are loaded locally.' : 'Choose a CSV with timestamp and OHLC columns.'}</div>{/if}
+			{:else if source === 'Provider snapshot'}
+				<div class="market-note provider-note"><span>{providerStatus === 'connected' ? `${providerBars.length.toLocaleString()} bars · freshness unknown` : `Provider stream · ${providerStatus}`}{providerError ? ` · ${providerError}` : ''}</span></div>
+			{:else}
+				<div class="market-note engine-note"><Activity size={14}/><span>{liveError || (liveBars.length ? `Engine snapshot · ${liveBars.length.toLocaleString()} bars · broker freshness unknown` : 'Reads the currently subscribed engine chart. It sends no commands and does not simulate data.')}</span></div>
+			{/if}
+		</div>
+		<div class="chart-meta">
+			<i class:offline={source === 'Live engine' && liveStatus !== 'connected'}></i>
+			<b>{source === 'Live engine' ? `Live engine · ${liveStatus}` : source === 'Provider snapshot' ? `Provider stream · ${providerStatus}` : barType}</b>
+			<span>·</span>
+			{source === 'Provider snapshot' ? `${providerMeta}${providerError ? ` · ${providerError}` : ''}` : source === 'Live engine' ? `Broker: not reported · Chart freshness: unknown · ${liveUpdatedAt ? `Observer updated ${Math.max(0, Math.floor((liveNow - liveUpdatedAt) / 1000))}s ago${liveStale ? ' · stale' : ''}` : 'No successful observer response'}${liveError ? ` · ${liveError}` : ''}` : source === 'Stored cache' ? cacheStatus || 'Stored cache series' : csvName || 'Upload OHLC data to inspect bars'}
+		</div>
+		<div class="chart-stage" bind:this={chartEl}>
+			{#if source === 'Live engine' ? !liveBars.length : source === 'Provider snapshot' ? !providerBars.length : !raw.length}
+				<div class="chart-empty">
+					<div class="empty-icon"><BarChart3 size={23}/></div>
+					<strong>{source === 'Live engine' ? (liveBusy ? 'Connecting to engine…' : liveError ? 'Live market unavailable' : 'Waiting for engine market snapshot') : source === 'Provider snapshot' ? providerStatus === 'connecting' ? 'Connecting to provider…' : providerError ? 'Provider market unavailable' : 'Start the provider stream' : cacheLoading ? 'Loading stored bars…' : cacheError ? 'Stored bars unavailable' : restoredWithoutData ? 'Workspace settings restored' : 'Your chart will appear here'}</strong>
+					<span>{source === 'Provider snapshot' ? 'Use Provider controls above to start the stream. Provider authentication occurs only after that explicit request.' : source === 'Live engine' ? (liveError || 'The observer reads the already subscribed engine market snapshot. It sends no commands and does not simulate data.') : cacheError || csvError || (restoredWithoutData ? 'Saved workspaces keep settings only. Select a data source and dataset or reload the CSV.' : source === 'Stored cache' ? 'Choose an available stored dataset and series above. No sample market data is shown.' : 'Upload your own OHLC data from the chart toolbar. No sample market data is shown.')}</span>
+				</div>
+			{/if}
+		</div>
+		<div class="chart-foot"><span><i></i>{source === 'Provider snapshot' ? (providerBars.length ? `Provider stream · ${providerStatus} · freshness unknown` : `Provider stream ${providerStatus}`) : source === 'Live engine' ? (liveBars.length ? `Engine snapshot · ${liveStale ? 'stale' : 'observer current'} · broker freshness unknown` : liveStatus === 'connected' ? 'Engine connected · no bars in snapshot' : 'Engine disconnected') : raw.length ? (source === 'Stored cache' ? 'Stored cache bars' : 'CSV loaded locally') : cacheLoading ? 'Reading stored cache' : cacheError ? 'Stored cache error' : 'No bars loaded'}</span><span><a href="https://www.tradingview.com/" target="_blank" rel="noreferrer">Lightweight Charts™ by TradingView</a></span></div>
+	</section>
+	<section class="panel setup strategy-dock" aria-label="Backtest strategy and results">
+		<header class="dock-header">
+			<div class="dock-title"><div class="kicker">OFFLINE REPLAY</div><h2>{activePanel === 'strategy' ? 'Strategy' : 'Results'}</h2></div>
+			<nav class="dock-tabs" aria-label="Backtest panels">
+				<button class:active={activePanel === 'strategy'} type="button" aria-pressed={activePanel === 'strategy'} onclick={() => activePanel = 'strategy'}>Strategy</button>
+				<button class:active={activePanel === 'results'} type="button" aria-pressed={activePanel === 'results'} onclick={() => activePanel = 'results'}>Results</button>
+			</nav>
+			{#if activePanel === 'strategy'}
+				<button class="btn secondary dock-editor" type="button" aria-label="Open sweep and script editors" title="Open sweep and script editors" onclick={openTools}><SlidersHorizontal size={14}/><span>Sweep and script editors</span></button>
+			{/if}
+		</header>
+		<div class="dock-body">
+			{#if activePanel === 'strategy'}
+				<div class="strategy-controls">
+					<input class="strategy-search" type="search" bind:value={strategySearch} placeholder="Search specs…" aria-label="Search native sweep specs" disabled={strategyLoading || !sweeps.length || !!activeJob}/>
+					<select class="strategy-spec" bind:value={strategySweepId} aria-label="Existing native sweep spec" disabled={strategyLoading || !sweeps.length || !!activeJob}>
+						<option value="">{strategyLoading ? 'Loading native specs…' : searchNeedle && !filteredSweeps.length ? 'No matching specs' : sweeps.length ? 'Select a native sweep spec' : 'No supported native specs found'}</option>
+						{#each visibleSweeps as item (item.id)}<option value={item.id}>{item.name} · {item.sweepId}{item.id === strategySweepId && !filteredSweeps.some(x => x.id === item.id) && searchNeedle ? ' · current selection' : ''}</option>{/each}
+					</select>
+					<div class="strategy-actions"><button class="btn secondary" type="button" onclick={() => submitStrategy('validate')} disabled={strategyBusy || !!activeJob || !strategySweepId}><Activity size={14}/>Validate</button><button class="btn primary" type="button" onclick={() => submitStrategy('run')} disabled={strategyBusy || !!activeJob || !strategySweepId}><Play size={14} fill="currentColor"/>Run replay</button></div>
+				</div>
+					{#if !activeJob && searchNeedle}<div class="dock-context">{filteredSweeps.length.toLocaleString()} matching specs{filteredSweeps.length > 100 ? ' · showing first 100' : ''}{selectedSweep ? ` · Selected: ${selectedSweep.name}` : ''}</div>{:else if !activeJob && selectedSweep}<div class="dock-context">{selectedSweep.name} · dataset view {selectedSweep.datasetViewId ?? 'not reported'} · runs use the spec’s configured dataset.</div>{/if}
+					{#if activeJob}<div class="dock-progress"><div class="dock-progress-head"><b>{activeJob.operation === 'run' || activeJob.operation === 'lua-run' ? 'Replay' : activeJob.operation === 'validate' || activeJob.operation === 'lua-validate' ? 'Validation' : 'Ranking'} {activeJob.status}</b><button class="btn danger" type="button" onclick={cancelStrategy} disabled={strategyBusy}>Cancel</button></div><ReplayJobProgress compact progress={activeJob.progress} jobStatus={activeJob.status} jobError={activeJob.error}/></div>{/if}
+				{#if strategyError || strategyActionError}<small class="error dock-error">{strategyActionError || strategyError}</small>{/if}
+			{:else}
+				<div class="results-controls">
+					{#if selectedRun}
+						<select class="strategy-spec" bind:value={selectedRunJobId} aria-label="Completed strategy run">{#each completedRuns as run (run.id)}<option value={run.id}>{run.sweepId} · {new Date(run.updatedAt).toLocaleString()} · {run.id.slice(0, 8)}</option>{/each}</select>
+						<select class="metric-select" bind:value={strategyMetric} aria-label="Ranking metric">{#each rankMetrics as metric}<option value={metric}>{metric}</option>{/each}</select>
+						<button class="btn secondary" type="button" onclick={() => submitStrategy('rank')} disabled={strategyBusy || !!activeJob}><BarChart3 size={14}/>Rank selected run</button>
+					{:else}<div class="empty-panel">Run a replay to populate results and ranking controls.</div>{/if}
+					<button class="btn secondary" type="button" onclick={openAnalysis} disabled={!displayRun && !historyJobs.length}><BarChart3 size={14}/>Job history and analysis{#if historyJobs.length}<span class="count">{historyJobs.length}</span>{/if}</button>
+				</div>
+			{/if}
+		</div>
+	</section>
+</div>
+		</div>
 	</main>
+	<dialog bind:this={providerDialog} class="modal-card provider-card" aria-labelledby="provider-title">
+		<header class="modal-head"><div><div class="kicker">MARKET SOURCE</div><h2 id="provider-title">Provider stream controls</h2></div><button class="icon modal-close" type="button" aria-label="Close provider controls" onclick={closeProviderDialog}>×</button></header>
+		<div class="modal-body">{#if source === 'Provider snapshot'}<StandaloneMarketSource on:snapshot={showProviderSnapshot} on:state={showProviderState}/>{/if}</div>
+	</dialog>
 	{#if showTools}
 			<dialog bind:this={toolsDialog} class="modal-card" aria-labelledby="tools-title" onclose={() => showTools = false}>
 				<header class="modal-head"><div><div class="kicker">ADVANCED CONFIGURATION</div><h2 id="tools-title">Sweep and script editors</h2></div><button class="icon modal-close" type="button" aria-label="Close editor" onclick={closeTools}>×</button></header>
@@ -139,55 +235,111 @@
 </div>
 
 <style>
-@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap');
-.replay-results{margin-top:16px;padding:18px;min-width:0}.replay-results h2{font:500 20px Georgia,serif;margin:5px 0 0}
-:global(*){box-sizing:border-box}:global(body){margin:0;background:#f4f2ec;color:#282921;font-family:'DM Sans',sans-serif;font-size:13px}:global(button),:global(input),:global(select){font:inherit}:global(button){cursor:pointer}.shell{min-height:100vh;display:flex}.rail{width:70px;flex:0 0 70px;background:#242920;color:#d8d9ce;display:flex;align-items:center;flex-direction:column;padding:18px 0;gap:44px}.brand{display:flex;align-items:center;flex-direction:column;gap:7px;color:#f0eee6;text-decoration:none;font:700 9px Manrope,sans-serif;letter-spacing:.16em}.brand-mark{width:30px;height:30px;border-radius:9px;background:#bb984f;color:#242920;display:grid;place-items:center;font:800 16px Manrope}.rail-bottom{display:flex;flex-direction:column;align-items:center;gap:12px}.rail-bottom{margin-top:auto}.icon{border:0;background:transparent;color:inherit;display:grid;place-items:center}.avatar{width:29px;height:29px;border-radius:50%;background:#d7d1c1;color:#4c4d42;display:grid;place-items:center;font:700 10px Manrope}.main{min-width:0;flex:1}.chart-foot i,.chart-meta i{display:inline-block;width:6px;height:6px;border-radius:50%;background:#709079}.content{max-width:1440px;margin:auto;padding:31px 38px 26px}.kicker{color:#97845a;font-size:9px;font-weight:700;letter-spacing:.14em;display:flex;align-items:center;gap:6px}.btn{min-height:34px;padding:0 12px;border:1px solid #e4e0d6;border-radius:8px;background:#fff;color:#5e5c52;display:inline-flex;align-items:center;justify-content:center;gap:7px;font-size:10px;font-weight:600}.btn:hover:not(:disabled){border-color:#c9b57d;color:#574a2d}.btn:disabled{opacity:.48;cursor:not-allowed}.btn.primary{border-color:#343a30;background:#343a30;color:#f7f5ed}.btn.secondary{background:#faf9f5}.count{border-radius:10px;background:#ece9df;color:#827a66;padding:2px 6px;font-size:9px}.saved{border:1px solid #e8e4da;background:#fff;border-radius:12px;padding:14px 17px;margin:-9px 0 19px}.saved-head,.saved-item{display:flex;align-items:center;justify-content:space-between;gap:12px}.saved-head b{font:700 12px Manrope}.saved-head p{margin:3px 0;color:#928d80;font-size:10px}.saved-item{border-top:1px solid #f0eee8;padding:9px 0}.saved-name{border:0;background:none;text-align:left;display:flex;flex-direction:column;gap:3px;color:#44453c}.saved-name span,.saved-item small{font-size:9px;color:#918c80}.empty-saved{padding:14px 0;color:#918c80;font-size:11px}.grid{display:grid;grid-template-columns:minmax(0,1.75fr) minmax(320px,.95fr);gap:17px;align-items:start}.panel{border:1px solid #e8e5dc;border-radius:13px;background:#fbfaf7;box-shadow:0 2px 8px #403b2c08}.chart-panel{min-width:0;min-height:512px;padding:18px 20px 12px;display:flex;flex-direction:column}.chart-head{display:flex;justify-content:space-between;align-items:center}.kicker{font-size:8px}.instrument{display:flex;align-items:center;gap:10px;margin-top:7px}.instrument strong{font:700 17px Manrope;letter-spacing:-.02em}.pill{font-size:9px;color:#8a8578;background:#f0eee8;padding:4px 7px;border-radius:9px}.chart-tools{display:flex;gap:7px}.select-wrap{height:30px;border:1px solid #e8e4da;border-radius:7px;padding:0 9px;display:flex;align-items:center;gap:7px;color:#8d8779}.chart-meta{min-height:35px;height:auto;padding:8px 0;display:flex;align-items:center;gap:7px;color:#a19c90;font-size:9px;border-bottom:1px solid #eeece5}.chart-meta b{color:#777468;font-weight:500}.chart-meta i.offline{background:#bc7461}.chart-stage{min-width:0;position:relative;min-height:350px;flex:1}.chart-empty{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;flex-direction:column;text-align:center;padding:20px;color:#918c80;gap:7px}.chart-empty strong{color:#59594f;font:600 12px Manrope}.chart-empty span{font-size:10px;max-width:340px;line-height:1.6}.empty-icon{width:43px;height:43px;display:grid;place-items:center;border-radius:12px;background:#f1efe8;color:#9a895c;margin-bottom:4px}.btn.upload{margin-top:8px}.btn.upload input,.drop input{display:none}.chart-foot{border-top:1px solid #eeece5;padding-top:9px;display:flex;justify-content:space-between;color:#979285;font-size:9px}.chart-foot>span:first-child{display:flex;align-items:center;gap:6px}.chart-foot a{color:#9a9588;text-decoration:none}.setup{padding:19px 18px;min-width:0}.panel-title{display:flex;justify-content:space-between;align-items:center;margin-bottom:20px}.panel-title h2{font:700 17px Manrope;margin:5px 0 0;letter-spacing:-.03em}.label{font-size:9px;font-weight:600;color:#6e6b60;margin:10px 0 6px}.select-box{min-height:34px;border:1px solid #e8e4da;background:#fff;border-radius:7px;display:flex;align-items:center;gap:8px;padding:0 9px;color:#8f897c}.select-box select,.select-box input{width:100%;min-width:0;border:0;outline:0;background:transparent;color:#57564d;font-size:10px;appearance:none}.drop{display:flex;align-items:center;gap:10px;border:1px dashed #d9d4c7;border-radius:8px;background:#fff;padding:11px;margin:11px 0;color:#9a895c;cursor:pointer}.drop span{display:flex;flex-direction:column;gap:3px;min-width:0}.drop b{font-size:10px;font-weight:600;color:#68665c;overflow:hidden;text-overflow:ellipsis}.drop small{font-size:9px;color:#a09a8e}.field-row{display:grid;grid-template-columns:1fr 1fr;gap:9px}.field-row .select-box{min-height:34px}.ha-note,.note{color:#918c80;font-size:9px;line-height:1.55;margin:9px 0}.note{display:flex;gap:7px;background:#f3f1eb;padding:9px;border-radius:7px}.note :global(svg){flex:none;color:#9a895c}.divider{height:1px;background:#ebe8df;margin:14px 0}.error{display:block;color:#a74f42;font-size:9px;line-height:1.5;margin:7px 0}.save-row{display:flex;gap:7px;margin-top:15px}.save-row input{min-width:0;flex:1;height:33px;border:1px solid #e7e3d9;border-radius:7px;padding:0 9px;background:#fff;color:#5e5a50;font-size:10px}.toast{position:fixed;right:24px;bottom:22px;border-radius:9px;background:#2d332b;color:#fff;padding:11px 15px;font-size:11px;box-shadow:0 6px 24px #0002}
-/* Cache selectors remain sized to their container; chart headers wrap on phones. */
-.select-wrap span{font-size:10px;color:#615e54}.cache-controls{margin:9px 0 13px}.series-label{margin-top:10px}.cache-message{display:block;color:#969080;font-size:9px;margin-top:7px}.select-box input.raw-value{min-width:0;border:0;outline:0;background:transparent;color:#57564d;font-size:10px}.select-box select:disabled,.select-box input:disabled{color:#8d897d;cursor:not-allowed}.select-box>span{font-size:10px;color:#615e54;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.strategy-search{width:100%;height:34px;border:1px solid #e8e4da;border-radius:7px;padding:0 9px;background:#fff;color:#57564d;font-size:10px}.strategy-search::placeholder{color:#aaa497}.strategy-actions,.rank-controls{display:flex;gap:8px;margin:11px 0;align-items:center}.strategy-actions>.btn{flex:1;justify-content:center}.strategy-status,.strategy-result{border:1px solid #e7e2d8;border-radius:10px;background:#fbfaf7;padding:11px;margin:11px 0;min-width:0}.strategy-status>div,.result-head{display:flex;align-items:center;justify-content:space-between;gap:8px}.strategy-result pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:190px;overflow:auto;font:10px/1.5 ui-monospace,monospace;color:#615e54;background:#f2f0e9;border-radius:7px;padding:9px;margin:9px 0 0}.strategy-result>small{display:block;color:#8a8579;font-size:9px;margin-top:5px;overflow-wrap:anywhere}.job-error{color:#9b4a3c!important;background:#fbefeb!important}.job-state{font-size:9px;text-transform:uppercase;letter-spacing:.06em;color:#777}.job-state.complete{color:#55725e}.job-state.failed{color:#a54e3f}.job-state.cancelled{color:#92743b}.job-state.queued,.job-state.running{color:#8b6c2a}.rank-controls .select-box{flex:1;min-width:90px}.rank-controls .btn{white-space:nowrap}.btn.danger{color:#a34b3e;background:#fbefeb;border:1px solid #eed3cc;padding:6px 9px;font-size:10px}
-@media(max-width:560px){.chart-head{align-items:flex-start;gap:9px;flex-direction:column}.chart-tools{max-width:100%;flex-wrap:wrap}.instrument{flex-wrap:wrap}.chart-meta{align-items:flex-start;flex-wrap:wrap;overflow-wrap:anywhere}.chart-foot{gap:8px;flex-wrap:wrap}}
-@media(max-width:920px){.content{padding:24px 20px}.grid{grid-template-columns:minmax(0,1fr)}.chart-panel{min-height:420px}}@media(max-width:560px){.rail{width:52px;flex-basis:52px}.content{padding:21px 12px}.chart-panel{padding:14px 12px;min-height:400px}.chart-stage{min-height:260px}.chart-foot{font-size:8px}}
-
-/* TradingView-style chart workspace: one fixed viewport, with detail views opened on demand. */
 :global(html), :global(body), :global(#svelte) { width: 100%; height: 100%; overflow: hidden; }
-:global(body) { min-width: 320px; margin: 0; }
-.shell { width: 100%; height: 100vh; height: 100dvh; min-height: 0; overflow: hidden; }
-.rail { width: 58px; flex: 0 0 58px; padding: 12px 0; gap: 30px; }
-.main { display: flex; flex: 1; flex-direction: column; height: 100%; min-height: 0; overflow: hidden; }
-.content { width: 100%; max-width: none; height: 100%; min-height: 0; flex: 1; margin: 0; padding: 8px; overflow: hidden; position: relative; }
-.grid { width: 100%; height: 100%; min-height: 0; grid-template-columns: minmax(0, 1fr) minmax(300px, 350px); gap: 8px; align-items: stretch; overflow: hidden; }
-.panel { min-height: 0; }
-.chart-panel { display: flex; flex: 1; min-width: 0; height: 100%; min-height: 0; overflow: hidden; padding: 12px 14px 10px; }
-.chart-head { gap: 12px; flex: 0 0 auto; }
-.chart-stage { height: auto; min-height: 0; flex: 1 1 auto; }
-.chart-foot { flex: 0 0 auto; font-size: 10px; }
-.chart-meta { font-size: 10px; }
-.setup { display: flex; flex-direction: column; height: 100%; min-height: 0; overflow: hidden; padding: 12px; }
-.panel-title { flex: 0 0 auto; margin-bottom: 10px; gap: 8px; }
-.panel-title h2 { font-size: 15px; }
-.saved-trigger { min-height: 31px; padding: 0 9px; white-space: nowrap; }
-.panel-tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 3px; padding: 3px; margin-bottom: 10px; border: 1px solid #e8e5dc; border-radius: 9px; background: #f2f0e9; flex: 0 0 auto; }
-.panel-tabs button { min-height: 31px; border: 0; border-radius: 6px; background: transparent; color: #817c70; font-size: 11px; font-weight: 600; cursor: pointer; }
-.panel-tabs button:hover { color: #5e543a; }
-.panel-tabs button.active { background: #fbfaf7; color: #343a30; box-shadow: 0 1px 3px #403b2c14; }
-.panel-body { display: flex; flex: 1 1 auto; flex-direction: column; gap: 7px; min-height: 0; overflow: hidden; }
-.panel-body > * { flex: 0 0 auto; }
-.panel-intro { display: flex; flex-direction: column; gap: 3px; margin: 0 0 3px; }
-.panel-intro strong { color: #48483f; font: 600 12px Manrope, sans-serif; }
-.panel-intro span { color: #898477; font-size: 10px; line-height: 1.45; }
-.empty-panel { border: 1px dashed #ddd8ca; border-radius: 8px; padding: 11px; color: #8e887b; font-size: 11px; line-height: 1.45; }
-.full-width { width: 100%; justify-content: center; }
-.panel-body .label { margin: 7px 0 4px; font-size: 10px; }
-.panel-body .select-box { min-height: 32px; }
-.panel-body .note { margin: 5px 0; padding: 8px; }
-.panel-body .divider { margin: 8px 0; }
-.panel-body .cache-message { font-size: 10px; }
-.panel-body .strategy-search { height: 32px; }
-.panel-body .strategy-actions, .panel-body .rank-controls { margin: 7px 0; }
-.panel-body .strategy-status { padding: 8px; margin: 6px 0; }
-.saved { position: absolute; z-index: 30; top: 12px; right: 366px; width: min(500px, calc(100vw - 430px)); max-height: calc(100dvh - 24px); overflow: auto; box-shadow: 0 12px 38px #24292026; }
-.modal-card { display: flex; flex-direction: column; width: min(1040px, calc(100vw - 36px)); max-height: calc(100dvh - 36px); min-height: 0; overflow: hidden; border: 1px solid #e8e5dc; border-radius: 14px; background: #fbfaf7; box-shadow: 0 18px 60px #161a1740; position:fixed; inset:0; margin:auto; padding:0; color:inherit; }
-.modal-head { display: flex; flex: 0 0 auto; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 18px; border-bottom: 1px solid #e8e5dc; }
+:global(*) { box-sizing: border-box; }
+:global(body) { min-width: 320px; margin: 0; background: #f4f2ec; color: #282921; font-family: 'DM Sans', sans-serif; font-size: 13px; }
+:global(button), :global(input), :global(select) { font: inherit; }
+:global(button) { cursor: pointer; }
+.shell { width: 100%; height: 100vh; height: 100dvh; min-height: 0; display: flex; overflow: hidden; }
+.rail { width: 58px; flex: 0 0 58px; display: flex; flex-direction: column; align-items: center; gap: 30px; padding: 12px 0; background: #242920; color: #d8d9ce; }
+.brand { display: flex; flex-direction: column; align-items: center; gap: 7px; color: #f0eee6; text-decoration: none; font: 700 9px Manrope, sans-serif; letter-spacing: .16em; }
+.brand-mark { width: 30px; height: 30px; display: grid; place-items: center; border-radius: 9px; background: #bb984f; color: #242920; font: 800 16px Manrope, sans-serif; }
+.rail-bottom { display: flex; flex-direction: column; align-items: center; gap: 12px; margin-top: auto; }
+.avatar { width: 29px; height: 29px; display: grid; place-items: center; border-radius: 50%; background: #d7d1c1; color: #4c4d42; font: 700 10px Manrope, sans-serif; }
+.main { min-width: 0; height: 100%; flex: 1; display: flex; flex-direction: column; overflow: hidden; }
+.content { position: relative; width: 100%; max-width: none; height: 100%; min-height: 0; flex: 1; margin: 0; padding: 8px; overflow: hidden; }
+.grid { display: grid; }
+.workspace-grid { width: 100%; height: 100%; min-height: 0; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 4fr) minmax(132px, 1fr); gap: 8px; overflow: hidden; }
+.workspace-grid > .chart-panel { grid-row: 1; }
+.workspace-grid > .strategy-dock { grid-row: 2; }
+.workspace-grid.has-active-job { grid-template-rows: minmax(0, 4fr) minmax(180px, 1fr); }
+.panel { min-height: 0; border: 1px solid #e8e5dc; border-radius: 13px; background: #fbfaf7; box-shadow: 0 2px 8px #403b2c08; }
+.chart-panel { display: flex; flex: 1; min-width: 0; height: 100%; min-height: 0; flex-direction: column; gap: 6px; overflow: hidden; padding: 12px 14px 10px; }
+.chart-head { min-height: 38px; flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.chart-heading { min-width: 180px; }
+.kicker { display: flex; align-items: center; gap: 6px; color: #97845a; font-size: 8px; font-weight: 700; letter-spacing: .14em; }
+.instrument { display: flex; align-items: center; gap: 10px; margin-top: 2px; }
+.instrument strong { color: #33342e; font: 700 17px Manrope, sans-serif; letter-spacing: -.02em; }
+.pill { padding: 4px 7px; border-radius: 9px; background: #f0eee8; color: #8a8578; font-size: 9px; }
+.chart-tools { display: flex; gap: 7px; }
+.market-actions { align-items: end; flex-wrap: wrap; justify-content: flex-end; }
+.compact-control { display: grid; min-width: 95px; gap: 3px; color: #777164; font-size: 10px; }
+.compact-control > span { white-space: nowrap; }
+.compact-control select, .compact-control input { height: 30px; min-width: 0; max-width: 100%; padding: 0 8px; border: 1px solid #e8e4da; border-radius: 7px; background: #fff; color: #57564d; font-size: 11px; }
+.source-control select { min-width: 125px; }
+.symbol-control input { width: 128px; }
+.btn { min-height: 34px; display: inline-flex; align-items: center; justify-content: center; gap: 7px; padding: 0 12px; border: 1px solid #e4e0d6; border-radius: 8px; background: #fff; color: #5e5c52; font-size: 10px; font-weight: 600; white-space: nowrap; }
+.btn:hover:not(:disabled) { border-color: #c9b57d; color: #574a2d; }
+.btn:disabled { cursor: not-allowed; opacity: .48; }
+.btn.primary { border-color: #343a30; background: #343a30; color: #f7f5ed; }
+.btn.secondary { background: #faf9f5; }
+.btn.danger { padding: 0 9px; border: 1px solid #eed3cc; background: #fbefeb; color: #a34b3e; font-size: 10px; }
+.upload-control { max-width: 190px; min-height: 30px; overflow: hidden; padding: 0 9px; text-overflow: ellipsis; }
+.upload-control input { display: none; }
+.save-compact, .saved-trigger { min-height: 30px; padding: 0 8px; }
+.count { padding: 2px 6px; border-radius: 10px; background: #ece9df; color: #827a66; font-size: 9px; }
+.market-toolbar { min-height: 38px; flex: 0 0 auto; display: flex; align-items: end; flex-wrap: wrap; gap: 7px; padding: 4px 0 6px; border-bottom: 1px solid #eeece5; }
+.dataset-control { min-width: min(360px, 38vw); }
+.series-control { min-width: min(260px, 30vw); }
+.raw-value-control { min-width: 90px; }
+.transform-control { min-width: 145px; }
+.market-note { min-width: 0; max-width: 48%; overflow: hidden; color: #8e887b; font-size: 10px; line-height: 1.35; text-overflow: ellipsis; }
+.market-note.error { color: #a74f42; }
+.provider-note, .engine-note { display: flex; align-items: center; gap: 8px; }
+.engine-note :global(svg) { flex: 0 0 auto; color: #9a895c; }
+.chart-meta { min-height: 25px; flex: 0 0 auto; display: flex; align-items: center; gap: 7px; overflow: hidden; padding: 4px 0; border-bottom: 1px solid #eeece5; color: #a19c90; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+.chart-meta b { color: #777468; font-weight: 500; }
+.chart-meta i, .chart-foot i { width: 6px; height: 6px; flex: 0 0 auto; display: inline-block; border-radius: 50%; background: #709079; }
+.chart-meta i.offline { background: #bc7461; }
+.chart-stage { position: relative; min-width: 0; min-height: 0; flex: 1 1 auto; }
+.chart-empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 7px; padding: 20px; color: #918c80; text-align: center; }
+.chart-empty strong { color: #59594f; font: 600 12px Manrope, sans-serif; }
+.chart-empty span { max-width: 340px; font-size: 10px; line-height: 1.6; }
+.empty-icon { width: 43px; height: 43px; display: grid; place-items: center; margin-bottom: 4px; border-radius: 12px; background: #f1efe8; color: #9a895c; }
+.chart-foot { flex: 0 0 auto; display: flex; justify-content: space-between; gap: 8px; padding-top: 7px; border-top: 1px solid #eeece5; color: #979285; font-size: 9px; }
+.chart-foot > span:first-child { display: flex; align-items: center; gap: 6px; }
+.chart-foot a { color: #9a9588; text-decoration: none; }
+.setup { min-width: 0; }
+.strategy-dock { display: flex; flex-direction: column; gap: 4px; overflow: hidden; padding: 7px 12px; }
+.dock-header { min-height: 30px; flex: 0 0 auto; display: grid; grid-template-columns: minmax(120px, 1fr) auto minmax(120px, 1fr); align-items: center; gap: 10px; }
+.dock-title h2 { margin: 0; color: #393a32; font: 700 14px Manrope, sans-serif; }
+.dock-title .kicker { font-size: 8px; }
+.dock-tabs { display: flex; gap: 4px; padding: 3px; border: 1px solid #e8e5dc; border-radius: 8px; background: #f2f0e9; }
+.dock-tabs button { min-height: 26px; padding: 0 12px; border: 0; border-radius: 5px; background: transparent; color: #817c70; font-size: 11px; font-weight: 600; }
+.dock-tabs button.active { background: #fbfaf7; color: #343a30; box-shadow: 0 1px 3px #403b2c14; }
+.dock-editor { justify-self: end; min-height: 28px; padding: 0 8px; font-size: 10px; }
+.dock-body { min-height: 0; flex: 1 1 auto; display: flex; flex-direction: column; justify-content: center; gap: 4px; overflow: hidden; }
+.strategy-controls { min-height: 32px; display: grid; grid-template-columns: minmax(150px, .8fr) minmax(220px, 1.5fr) auto; align-items: center; gap: 8px; }
+.strategy-search, .strategy-spec, .metric-select { width: 100%; min-width: 0; height: 31px; padding: 0 9px; border: 1px solid #e8e4da; border-radius: 7px; background: #fff; color: #57564d; font-size: 11px; }
+.strategy-search::placeholder { color: #aaa497; }
+.strategy-actions { display: flex; align-items: center; gap: 6px; margin: 0; }
+.strategy-actions .btn { min-height: 31px; padding: 0 9px; font-size: 10px; }
+.dock-context { overflow: hidden; color: #8e887b; font-size: 10px; line-height: 1.2; text-overflow: ellipsis; white-space: nowrap; }
+.dock-progress { min-height: 30px; display: flex; align-items: center; gap: 10px; }
+.dock-progress-head { flex: 0 0 auto; display: flex; align-items: center; gap: 8px; color: #716e63; font-size: 10px; }
+.dock-progress-head .btn { min-height: 26px; }
+.dock-progress :global(*) { min-width: 0; }
+.dock-error { margin: 0; font-size: 10px; }
+.results-controls { min-height: 32px; display: flex; align-items: center; gap: 8px; }
+.results-controls .strategy-spec { flex: 1 1 300px; }
+.results-controls .metric-select { flex: 0 1 180px; }
+.results-controls .btn { min-height: 31px; padding: 0 9px; font-size: 10px; }
+.empty-panel { flex: 1; padding: 7px 10px; border: 1px dashed #ddd8ca; border-radius: 8px; color: #8e887b; font-size: 11px; line-height: 1.45; }
+.saved { position: absolute; z-index: 30; top: 52px; right: 12px; width: min(430px, calc(100% - 24px)); max-height: calc(100dvh - 72px); overflow: auto; margin: 0; padding: 14px 17px; border: 1px solid #e8e4da; border-radius: 12px; background: #fff; box-shadow: 0 12px 38px #24292026; }
+.saved-head, .saved-item { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.saved-head b { font: 700 12px Manrope, sans-serif; }
+.saved-head p { margin: 3px 0; color: #928d80; font-size: 10px; }
+.saved-item { padding: 9px 0; border-top: 1px solid #f0eee8; }
+.saved-name { display: flex; flex-direction: column; gap: 3px; border: 0; background: none; color: #44453c; text-align: left; }
+.saved-name span, .saved-item small { color: #918c80; font-size: 9px; }
+.empty-saved { padding: 14px 0; color: #918c80; font-size: 11px; }
+.icon { display: grid; place-items: center; border: 0; background: transparent; color: inherit; }
+.toast { position: fixed; z-index: 80; right: 24px; bottom: 22px; padding: 11px 15px; border-radius: 9px; background: #2d332b; color: #fff; font-size: 11px; box-shadow: 0 6px 24px #0002; }
+.modal-card { position: fixed; inset: 0; width: min(1040px, calc(100vw - 36px)); max-height: calc(100dvh - 36px); min-height: 0; display: flex; flex-direction: column; overflow: hidden; margin: auto; padding: 0; border: 1px solid #e8e5dc; border-radius: 14px; background: #fbfaf7; color: inherit; box-shadow: 0 18px 60px #161a1740; }
+.modal-card::backdrop { background: #24292070; }
+.provider-card { width: min(980px, calc(100vw - 36px)); }
+.analysis-card { width: min(1200px, calc(100vw - 36px)); }
+.modal-head { flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 18px; border-bottom: 1px solid #e8e5dc; }
 .modal-head h2 { margin: 4px 0 0; color: #393a32; font: 700 17px Manrope, sans-serif; }
 .modal-close { width: 32px; height: 32px; border-radius: 7px; color: #716e63; font-size: 20px; }
 .modal-close:hover { background: #f0eee8; }
@@ -195,39 +347,65 @@
 .modal-body > .save-row { margin-top: 18px; }
 .modal-body .replay-results { margin: 0 0 12px; padding: 0; border: 0; box-shadow: none; }
 .modal-body .replay-results h2 { display: none; }
-.analysis-card { width: min(1200px, 100%); }
-.toast { z-index: 80; }
+.label { margin: 10px 0 6px; color: #6e6b60; font-size: 9px; font-weight: 600; }
+.select-box { min-height: 34px; display: flex; align-items: center; gap: 8px; padding: 0 9px; border: 1px solid #e8e4da; border-radius: 7px; background: #fff; color: #8f897c; }
+.select-box select { width: 100%; min-width: 0; border: 0; outline: 0; appearance: none; background: transparent; color: #57564d; font-size: 10px; }
+.save-row { display: flex; gap: 7px; margin-top: 15px; }
+.save-row input { min-width: 0; height: 33px; flex: 1; padding: 0 9px; border: 1px solid #e7e3d9; border-radius: 7px; background: #fff; color: #5e5a50; font-size: 10px; }
+.strategy-result { min-width: 0; margin: 11px 0; padding: 11px; border: 1px solid #e7e2d8; border-radius: 10px; background: #fbfaf7; }
+.result-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.strategy-result pre { max-height: 190px; overflow: auto; margin: 9px 0 0; padding: 9px; border-radius: 7px; background: #f2f0e9; color: #615e54; font: 10px/1.5 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.strategy-result > small { display: block; overflow-wrap: anywhere; margin-top: 5px; color: #8a8579; font-size: 9px; }
+.job-error { background: #fbefeb !important; color: #9b4a3c !important; }
+.job-state { color: #777; font-size: 9px; letter-spacing: .06em; text-transform: uppercase; }
+.job-state.complete { color: #55725e; }
+.job-state.failed { color: #a54e3f; }
+.job-state.cancelled { color: #92743b; }
+.job-state.queued, .job-state.running { color: #8b6c2a; }
+.error { display: block; margin: 7px 0; color: #a74f42; font-size: 9px; line-height: 1.5; }
 
 @media (max-width: 920px) {
   .rail { width: 50px; flex-basis: 50px; }
-  .grid { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) minmax(270px, 38vh); }
-  .chart-panel { grid-row: 1; }
-  .setup { grid-row: 2; }
-  .saved { right: 10px; width: min(500px, calc(100vw - 70px)); }
+  .workspace-grid { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 4fr) minmax(132px, 1fr); }
+  .chart-head { align-items: flex-start; }
+  .market-actions { max-width: 68%; }
+  .dock-header { grid-template-columns: minmax(100px, 1fr) auto minmax(90px, 1fr); }
+  .saved { right: 10px; }
 }
-@media (max-width: 560px) {
-  .rail { width: 44px; flex-basis: 44px; padding: 10px 0; gap: 20px; }
+@media (max-width: 640px) {
+  .rail { width: 44px; flex-basis: 44px; gap: 20px; padding: 10px 0; }
   .brand-mark { width: 27px; height: 27px; }
   .content { padding: 5px; }
-  .grid { grid-template-rows: minmax(0, 1fr) minmax(270px, 42vh); gap: 5px; }
-  .chart-panel { padding: 9px; }
-  .chart-head { align-items: flex-start; gap: 6px; }
-  .chart-tools { max-width: 55%; flex-wrap: wrap; justify-content: flex-end; }
-  .instrument { margin-top: 4px; }
+  .workspace-grid { grid-template-rows: minmax(0, 4fr) minmax(155px, 1fr); gap: 5px; }
+  .chart-panel { padding: 8px; }
+  .chart-head { flex-direction: column; gap: 5px; }
+  .market-actions { max-width: 100%; justify-content: flex-start; }
+  .market-toolbar { align-items: end; gap: 5px; }
+  .dataset-control, .series-control { min-width: 140px; flex: 1 1 140px; }
+  .market-note { max-width: 100%; flex: 1 1 100%; }
+  .chart-heading { min-width: 0; }
+  .instrument { flex-wrap: wrap; gap: 6px; }
   .instrument strong { font-size: 14px; }
-  .chart-meta { max-height: 42px; min-height: 0; overflow: hidden; padding: 5px 0; line-height: 1.35; }
-  .chart-foot { padding-top: 6px; gap: 4px; font-size: 9px; }
+  .chart-meta { max-height: 42px; min-height: 0; padding: 5px 0; overflow: hidden; line-height: 1.35; }
+  .chart-foot { flex-wrap: wrap; gap: 4px; padding-top: 6px; font-size: 9px; }
   .chart-foot a { display: none; }
-  .setup { padding: 8px; }
-  .panel-title { margin-bottom: 6px; }
-  .panel-tabs { margin-bottom: 6px; }
-  .panel-intro span { display: none; }
-  .saved { top: 6px; right: 6px; width: calc(100vw - 56px); max-height: calc(100dvh - 12px); }
+  .dock-header { grid-template-columns: minmax(0, 1fr) auto auto; gap: 5px; }
+  .dock-title .kicker { display: none; }
+  .dock-tabs { grid-column: 2; grid-row: 1; }
+  .dock-editor { grid-column: 3; grid-row: 1; width: 28px; min-width: 28px; justify-self: end; padding: 0; }
+  .dock-editor span { display: none; }
+  .strategy-controls { grid-template-columns: minmax(0, 1fr) auto; grid-template-rows: 29px 29px; gap: 4px; }
+  .strategy-search { grid-column: 1; grid-row: 1; height: 29px; }
+  .strategy-spec { grid-column: 1; grid-row: 2; height: 29px; }
+  .strategy-actions { grid-column: 2; grid-row: 1 / span 2; flex-direction: column; }
+  .strategy-actions .btn { min-height: 28px; }
+  .results-controls { flex-wrap: wrap; gap: 4px; }
+  .results-controls .strategy-spec { flex-basis: 100%; height: 28px; }
+  .results-controls .metric-select { flex: 1 1 100px; height: 28px; }
+  .results-controls .btn { min-height: 28px; }
+  .saved { top: 6px; right: 6px; width: calc(100% - 12px); max-height: calc(100dvh - 12px); }
   .modal-card { max-height: calc(100dvh - 12px); border-radius: 10px; }
   .modal-head { padding: 10px 12px; }
   .modal-body { padding: 10px 12px 14px; }
 }
-.panel-actions { display: flex; align-items: center; gap: 6px; }
-.panel-actions .btn { min-height: 30px; padding: 0 8px; font-size: 10px; }
-.modal-card::backdrop { background: #24292070; }
 </style>
