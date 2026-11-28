@@ -277,6 +277,7 @@ fn strategy_continue_applies_draft_config_and_arms() {
     select_ready_contract(&mut app);
     app.screen = Screen::Strategy;
     app.focus = Focus::NativeReversalMode;
+    app.strategy.native_reversal_mode = NativeReversalMode::Direct;
 
     app.handle_strategy_key(key(KeyCode::Right), &cmd_tx);
 

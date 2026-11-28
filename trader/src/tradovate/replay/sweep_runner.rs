@@ -926,9 +926,11 @@ async fn run_child(
                         );
                     }
                     Err(error) => {
-                        if child.replay_markov_orientation_gate.enabled {
+                        if child.replay_markov_orientation_gate.enabled
+                            || child.replay_regime_gate.enabled
+                        {
                             bail!(
-                                "replay Markov orientation gate must run in the prepared kernel; refusing reference fallback: {error}"
+                                "replay-only gate must run in the prepared kernel; refusing reference fallback: {error}"
                             );
                         }
                         let reason = format!("prepared kernel failed: {error}");
@@ -941,9 +943,10 @@ async fn run_child(
                 }
             }
             Err(reason) => {
-                if child.replay_markov_orientation_gate.enabled {
+                if child.replay_markov_orientation_gate.enabled || child.replay_regime_gate.enabled
+                {
                     bail!(
-                        "replay Markov orientation gate must run in the prepared kernel; refusing reference fallback: {reason}"
+                        "replay-only gate must run in the prepared kernel; refusing reference fallback: {reason}"
                     );
                 }
                 eprintln!(
@@ -1149,6 +1152,7 @@ fn completed_result_matches(
             && sweep.get("parameter_values") == Some(&json!(child.parameter_values))
             && sweep.get("overrides") == Some(&json!(child.overrides))
             && sweep.get("resolved_strategy") == Some(&json!(child.resolved_strategy))
+            && sweep.get("replay_regime_gate") == Some(&json!(child.replay_regime_gate))
             && (child.resolved_strategy.kind != crate::strategy::StrategyKind::Lua
                 || sweep.get("lua_source_sha256")
                     == Some(&json!(lua_source_sha256(&child.resolved_strategy))))
@@ -1495,6 +1499,7 @@ fn patch_result_with_sweep_metadata(
         "parameter_values": child.parameter_values,
         "overrides": child.overrides,
         "resolved_strategy": child.resolved_strategy,
+        "replay_regime_gate": child.replay_regime_gate,
         "lua_source_sha256": lua_source_sha256(&child.resolved_strategy),
         "dataset_view": child.base_dataset_view,
         "bar_type": child.bar_type,
@@ -1733,6 +1738,7 @@ mod tests {
             initial_capital: 10_000.0,
             margin: None,
             replay_markov_orientation_gate: Default::default(),
+            replay_regime_gate: Default::default(),
         }
     }
 
@@ -1909,6 +1915,7 @@ mod tests {
                 "parameter_values": child.parameter_values,
                 "overrides": child.overrides,
                 "resolved_strategy": child.resolved_strategy,
+                "replay_regime_gate": child.replay_regime_gate,
                 "dataset_view": child.base_dataset_view,
                 "bar_type": child.bar_type,
                 "candle_mode": child.candle_mode,
@@ -1931,6 +1938,13 @@ mod tests {
         assert!(
             completed_result_matches(&path, &child, &spec, &dataset_fingerprint)
                 .expect("inspect matching result")
+        );
+
+        let mut changed_gate = child.clone();
+        changed_gate.replay_regime_gate.enabled = true;
+        assert!(
+            !completed_result_matches(&path, &changed_gate, &spec, &dataset_fingerprint)
+                .expect("inspect changed replay regime gate")
         );
 
         document["sweep"]["fill_model"] = json!(ReplayFillModel::TickBidAsk);
@@ -1957,6 +1971,34 @@ mod tests {
         assert!(
             !completed_result_matches(&path, &child, &spec, &dataset_fingerprint)
                 .expect("inspect changed cache result")
+        );
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn saved_child_metadata_contains_replay_regime_gate() {
+        let path = std::env::temp_dir().join(format!(
+            "trader-sweep-regime-metadata-{}.json",
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let mut child = child();
+        child.replay_regime_gate.enabled = true;
+        child.replay_regime_gate.gate = super::super::regime_context::RegimeGate::Atr100Slope {
+            permission: super::super::regime_context::SlopeDirection::Rising,
+        };
+        fs::write(&path, br#"{"metadata":{}}"#).expect("write fixture result");
+        let mut summary = ReplaySweepRunSummary::pending(&child);
+        summary.result_path = Some(path.clone());
+        let mut spec = ReplaySweepSpec::default();
+        spec.sweep_id = child.parent_sweep_id.clone();
+
+        patch_result_with_sweep_metadata(&summary, &child, &spec, json!({}))
+            .expect("persist child metadata");
+        let saved: Value =
+            serde_json::from_slice(&fs::read(&path).expect("read result")).expect("parse result");
+        assert_eq!(
+            saved["sweep"]["replay_regime_gate"],
+            json!(child.replay_regime_gate)
         );
         let _ = fs::remove_file(path);
     }

@@ -144,6 +144,12 @@ impl App {
 
         match self.strategy.kind {
             StrategyKind::Native => match self.strategy.native_strategy {
+                NativeStrategyKind::EmaCross
+                    if self.strategy.native_ema.direction_gate.enabled
+                        && self.strategy.native_ema.direction_gate.inverted =>
+                {
+                    "on | EMA + inverted direction gate + fills".to_string()
+                }
                 NativeStrategyKind::EmaCross if self.strategy.native_ema.direction_gate.enabled => {
                     "on | EMA + direction gate + fills".to_string()
                 }
@@ -151,13 +157,21 @@ impl App {
                 NativeStrategyKind::HmaCross
                     if self.strategy.native_hma_cross.direction_gate.enabled =>
                 {
-                    "on | HMA + direction gate + fills".to_string()
+                    if self.strategy.native_hma_cross.direction_gate.inverted {
+                        "on | HMA + inverted direction gate + fills".to_string()
+                    } else {
+                        "on | HMA + direction gate + fills".to_string()
+                    }
                 }
                 NativeStrategyKind::HmaCross => "on | HMA fast/slow + fills".to_string(),
                 NativeStrategyKind::HeikinAshiColor => "on | Heikin-Ashi color + fills".to_string(),
                 NativeStrategyKind::VolumeAdaptiveHmaCross => {
                     let config = &self.strategy.native_volume_hma_cross;
-                    if config.ema_gate.enabled || config.hma_cross.direction_gate.enabled {
+                    if config.hma_cross.direction_gate.enabled
+                        && config.hma_cross.direction_gate.inverted
+                    {
+                        "on | volume HMA + inverted direction gate + fills".to_string()
+                    } else if config.ema_gate.enabled || config.hma_cross.direction_gate.enabled {
                         "on | volume HMA + EMA gate(s) + fills".to_string()
                     } else {
                         "on | volume-adaptive HMA + fills".to_string()
@@ -165,7 +179,11 @@ impl App {
                 }
                 NativeStrategyKind::VolumeAdaptiveEmaCross => {
                     let config = &self.strategy.native_volume_ema_cross;
-                    if config.ema_gate.enabled || config.ema_cross.direction_gate.enabled {
+                    if config.ema_cross.direction_gate.enabled
+                        && config.ema_cross.direction_gate.inverted
+                    {
+                        "on | volume EMA + inverted direction gate + fills".to_string()
+                    } else if config.ema_gate.enabled || config.ema_cross.direction_gate.enabled {
                         "on | volume EMA + EMA gate(s) + fills".to_string()
                     } else {
                         "on | volume-adaptive EMA + fills".to_string()
@@ -282,11 +300,14 @@ impl App {
                     }
                 }
 
-                overlay.label = if has_direction_gate {
-                    "ema + gate".to_string()
-                } else {
-                    "ema".to_string()
-                };
+                overlay.label =
+                    if has_direction_gate && self.strategy.native_ema.direction_gate.inverted {
+                        "ema + inverted gate".to_string()
+                    } else if has_direction_gate {
+                        "ema + gate".to_string()
+                    } else {
+                        "ema".to_string()
+                    };
             }
             NativeStrategyKind::HmaCross => {
                 let fast = hma_series(&close, self.strategy.native_hma_cross.fast_length.max(1));
@@ -356,7 +377,11 @@ impl App {
                     }
                 }
 
-                overlay.label = if has_direction_gate {
+                overlay.label = if has_direction_gate
+                    && self.strategy.native_hma_cross.direction_gate.inverted
+                {
+                    "hma x + inverted gate".to_string()
+                } else if has_direction_gate {
                     "hma x + gate".to_string()
                 } else {
                     "hma x".to_string()
@@ -476,11 +501,14 @@ impl App {
                     }
                 }
                 overlay.label = match (config.ema_gate.enabled, has_direction_gate) {
-                    (true, true) => "hma+rvol+ema+dir".to_string(),
-                    (true, false) => "hma+rvol+ema".to_string(),
-                    (false, true) => "hma+rvol+dir".to_string(),
+                    (true, true) => "hma+rvol+ema+dir gate".to_string(),
+                    (true, false) => "hma+rvol+ema gate".to_string(),
+                    (false, true) => "hma+rvol+dir gate".to_string(),
                     (false, false) => "hma+rvol".to_string(),
                 };
+                if has_direction_gate && config.hma_cross.direction_gate.inverted {
+                    overlay.label.push_str(" + inverted gate");
+                }
             }
             NativeStrategyKind::VolumeAdaptiveEmaCross => {
                 // Keep the compact overlay intentionally separate from the
@@ -509,11 +537,14 @@ impl App {
                     &mut overlay,
                 );
                 overlay.label = match (config.ema_gate.enabled, has_direction_gate) {
-                    (true, true) => "ema+rvol+2gates".to_string(),
-                    (true, false) => "ema+rvol+gate".to_string(),
-                    (false, true) => "ema+rvol+dir".to_string(),
+                    (true, true) => "ema+rvol+ema+dir gates".to_string(),
+                    (true, false) => "ema+rvol+ema gate".to_string(),
+                    (false, true) => "ema+rvol+dir gate".to_string(),
                     (false, false) => "ema+rvol".to_string(),
                 };
+                if has_direction_gate && config.ema_cross.direction_gate.inverted {
+                    overlay.label.push_str(" + inverted gate");
+                }
             }
             NativeStrategyKind::HmaAngle => {
                 let hma = zero_lag_hma_series(&close, self.strategy.native_hma.hma_length.max(1));
@@ -669,7 +700,11 @@ mod dashboard_visual_overlay_tests {
         .collect()
     }
 
-    fn overlay_for(kind: NativeStrategyKind, gate_enabled: bool) -> DashboardVisualOverlay {
+    fn overlay_for(
+        kind: NativeStrategyKind,
+        gate_enabled: bool,
+        gate_inverted: bool,
+    ) -> DashboardVisualOverlay {
         let mut app = App::new(AppConfig::default());
         app.strategy.kind = StrategyKind::Native;
         app.strategy.native_strategy = kind;
@@ -679,6 +714,7 @@ mod dashboard_visual_overlay_tests {
             enabled: gate_enabled,
             fast_length: 2,
             slow_length: 4,
+            inverted: gate_inverted,
             ..EmaCrossoverGateConfig::default()
         };
         app.strategy.native_hma_cross.fast_length = 2;
@@ -687,6 +723,27 @@ mod dashboard_visual_overlay_tests {
             enabled: gate_enabled,
             fast_length: 2,
             slow_length: 4,
+            inverted: gate_inverted,
+            ..EmaCrossoverGateConfig::default()
+        };
+        app.strategy
+            .native_volume_ema_cross
+            .ema_cross
+            .direction_gate = EmaCrossoverGateConfig {
+            enabled: gate_enabled,
+            fast_length: 2,
+            slow_length: 4,
+            inverted: gate_inverted,
+            ..EmaCrossoverGateConfig::default()
+        };
+        app.strategy
+            .native_volume_hma_cross
+            .hma_cross
+            .direction_gate = EmaCrossoverGateConfig {
+            enabled: gate_enabled,
+            fast_length: 2,
+            slow_length: 4,
+            inverted: gate_inverted,
             ..EmaCrossoverGateConfig::default()
         };
 
@@ -699,9 +756,14 @@ mod dashboard_visual_overlay_tests {
         let bars = test_bars();
         let expected_gate_segments = 2 * (bars.len() - 1);
 
-        for kind in [NativeStrategyKind::EmaCross, NativeStrategyKind::HmaCross] {
-            let with_gate = overlay_for(kind, true);
-            let without_gate = overlay_for(kind, false);
+        for kind in [
+            NativeStrategyKind::EmaCross,
+            NativeStrategyKind::HmaCross,
+            NativeStrategyKind::VolumeAdaptiveEmaCross,
+            NativeStrategyKind::VolumeAdaptiveHmaCross,
+        ] {
+            let with_gate = overlay_for(kind, true, false);
+            let without_gate = overlay_for(kind, false, false);
 
             assert!(
                 with_gate.label.contains("gate"),
@@ -740,6 +802,12 @@ mod dashboard_visual_overlay_tests {
             assert!(with_gate.glyphs.iter().any(|glyph| {
                 glyph.kind == OverlayGlyphKind::GateBearishCross && glyph.color == Color::Magenta
             }));
+
+            let inverted_gate = overlay_for(kind, true, true);
+            assert!(
+                inverted_gate.label.contains("inverted gate"),
+                "{kind:?}: inverted gate state should be visible in overlay label"
+            );
         }
     }
 }

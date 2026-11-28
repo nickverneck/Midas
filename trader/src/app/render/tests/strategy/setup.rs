@@ -9,28 +9,22 @@ fn strategy_reversal_mode_cycles_through_all_options() {
 
     assert_eq!(
         app.strategy.native_reversal_mode,
-        NativeReversalMode::Direct
+        NativeReversalMode::FlattenConfirmEnter
     );
 
     app.handle_strategy_key(key(KeyCode::Right), &cmd_tx);
+    assert_eq!(
+        app.strategy.native_reversal_mode,
+        NativeReversalMode::FlattenEnter
+    );
+
+    app.handle_strategy_key(key(KeyCode::Left), &cmd_tx);
     assert_eq!(
         app.strategy.native_reversal_mode,
         NativeReversalMode::FlattenConfirmEnter
     );
 
     app.handle_strategy_key(key(KeyCode::Left), &cmd_tx);
-    assert_eq!(
-        app.strategy.native_reversal_mode,
-        NativeReversalMode::Direct
-    );
-
-    app.handle_strategy_key(key(KeyCode::Left), &cmd_tx);
-    assert_eq!(
-        app.strategy.native_reversal_mode,
-        NativeReversalMode::CloseAllEnter
-    );
-
-    app.handle_strategy_key(key(KeyCode::Right), &cmd_tx);
     assert_eq!(
         app.strategy.native_reversal_mode,
         NativeReversalMode::Direct
@@ -123,27 +117,56 @@ fn daily_window_controls_render_and_are_keyboard_editable() {
         .iter()
         .position(|focus| *focus == Focus::DailyWindowEnabled)
         .expect("daily window toggle should be focusable");
+    for focus in [
+        Focus::DailyWindowTimezone,
+        Focus::DailyWindowStart,
+        Focus::DailyWindowEnd,
+        Focus::FlattenAtSessionEnd,
+    ] {
+        assert!(
+            !order.contains(&focus),
+            "disabled daily window child control should not be focusable: {focus:?}"
+        );
+    }
+
+    let setup = strategy_setup_text(&app);
+    assert!(setup.iter().any(|line| line.contains("Daily Window: off")));
+    for hidden_label in [
+        "Window Timezone: America/New_York",
+        "Window Start (HH:MM): 08:30",
+        "Window End (HH:MM): 11:15",
+        "Flatten At Session End: off",
+    ] {
+        assert!(
+            !setup.iter().any(|line| line.contains(hidden_label)),
+            "disabled daily window control should be hidden: {hidden_label}"
+        );
+    }
+
+    app.focus = Focus::DailyWindowEnabled;
+    app.handle_strategy_key(key(KeyCode::Right), &cmd_tx);
+    assert!(app.strategy.daily_window.enabled);
+
+    let order = app.strategy_focus_order();
     let timezone = order
         .iter()
         .position(|focus| *focus == Focus::DailyWindowTimezone)
-        .expect("daily window timezone should be focusable");
+        .expect("enabled daily window timezone should be focusable");
     let start = order
         .iter()
         .position(|focus| *focus == Focus::DailyWindowStart)
-        .expect("daily window start should be focusable");
+        .expect("enabled daily window start should be focusable");
     let end = order
         .iter()
         .position(|focus| *focus == Focus::DailyWindowEnd)
-        .expect("daily window end should be focusable");
+        .expect("enabled daily window end should be focusable");
     let flatten = order
         .iter()
         .position(|focus| *focus == Focus::FlattenAtSessionEnd)
-        .expect("daily window flatten toggle should be focusable");
+        .expect("enabled daily window flatten toggle should be focusable");
     assert!(enabled < timezone && timezone < start && start < end && end < flatten);
-
     let setup = strategy_setup_text(&app);
     for label in [
-        "Daily Window: off",
         "Window Timezone: America/New_York",
         "Window Start (HH:MM): 08:30",
         "Window End (HH:MM): 11:15",
@@ -151,13 +174,10 @@ fn daily_window_controls_render_and_are_keyboard_editable() {
     ] {
         assert!(
             setup.iter().any(|line| line.contains(label)),
-            "missing daily window control: {label}"
+            "enabled daily window control should render: {label}"
         );
     }
 
-    app.focus = Focus::DailyWindowEnabled;
-    app.handle_strategy_key(key(KeyCode::Right), &cmd_tx);
-    assert!(app.strategy.daily_window.enabled);
     app.focus = Focus::FlattenAtSessionEnd;
     app.handle_strategy_key(key(KeyCode::Right), &cmd_tx);
     assert!(app.strategy.daily_window.flatten_at_session_end);
@@ -168,6 +188,38 @@ fn daily_window_controls_render_and_are_keyboard_editable() {
         app.handle_strategy_key(key(KeyCode::Char(ch)), &cmd_tx);
     }
     assert_eq!(app.strategy.daily_window.start_local, "09:00");
+}
+
+#[test]
+fn ema_cross_setup_renders_and_edits_gate_inversion() {
+    let mut app = App::new(AppConfig::default());
+    let (cmd_tx, _cmd_rx) = unbounded_channel();
+    app.screen = Screen::Strategy;
+    app.strategy.kind = StrategyKind::Native;
+    app.strategy.native_strategy = NativeStrategyKind::EmaCross;
+    app.strategy.native_ema.direction_gate.enabled = true;
+
+    let setup = strategy_setup_text(&app);
+    assert!(
+        setup
+            .iter()
+            .any(|line| line.contains("EMA Direction Gate: on"))
+    );
+    assert!(
+        setup
+            .iter()
+            .any(|line| line.contains("Invert EMA Gate: off"))
+    );
+
+    app.focus = Focus::EmaDirectionGateInverted;
+    app.handle_strategy_key(key(KeyCode::Right), &cmd_tx);
+    assert!(app.strategy.native_ema.direction_gate.inverted);
+    let setup = strategy_setup_text(&app);
+    assert!(
+        setup
+            .iter()
+            .any(|line| line.contains("Invert EMA Gate: on"))
+    );
 }
 
 #[test]
@@ -212,6 +264,10 @@ fn volume_cross_direction_gate_controls_are_keyboard_focusable_and_rendered() {
             .iter()
             .position(|focus| *focus == Focus::EmaDirectionGateEnabled)
             .expect("direction gate toggle should be keyboard-focusable");
+        let inverted_index = order
+            .iter()
+            .position(|focus| *focus == Focus::EmaDirectionGateInverted)
+            .expect("direction gate inversion should be keyboard-focusable");
         let fast_index = order
             .iter()
             .position(|focus| *focus == Focus::EmaDirectionGateFastLength)
@@ -229,7 +285,8 @@ fn volume_cross_direction_gate_controls_are_keyboard_focusable_and_rendered() {
             .position(|focus| *focus == Focus::EmaDirectionGateExitBlockedCross)
             .expect("blocked-cross exit toggle should be keyboard-focusable");
         assert!(
-            enabled_index < flat_only_index
+            enabled_index < inverted_index
+                && inverted_index < flat_only_index
                 && flat_only_index < exit_blocked_index
                 && exit_blocked_index < fast_index
                 && fast_index < slow_index
@@ -244,6 +301,7 @@ fn volume_cross_direction_gate_controls_are_keyboard_focusable_and_rendered() {
         let lines = app.strategy_setup_lines();
         for label in [
             "EMA Direction Gate: on",
+            "Invert EMA Gate: off",
             "Only Enter When Flat: off",
             "Exit on Opposite Cross Blocked by Gate: off",
             "Gate Fast EMA Length: 4",
@@ -254,6 +312,9 @@ fn volume_cross_direction_gate_controls_are_keyboard_focusable_and_rendered() {
                 "missing rendered volume gate control: {label}"
             );
         }
+        app.focus = Focus::EmaDirectionGateInverted;
+        app.handle_strategy_key(key(KeyCode::Right), &cmd_tx);
+        assert!(app.native_direction_gate().expect("volume gate").inverted);
         app.focus = Focus::EmaDirectionGateFlatOnly;
         app.handle_strategy_key(key(KeyCode::Right), &cmd_tx);
         assert!(

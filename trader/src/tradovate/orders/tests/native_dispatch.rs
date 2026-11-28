@@ -310,6 +310,7 @@ fn protected_direct_reversal_uses_closeall_then_broker_strategy() {
     let mut session = test_session();
     session.execution_config.kind = StrategyKind::Native;
     session.execution_config.native_strategy = NativeStrategyKind::EmaCross;
+    session.execution_config.native_reversal_mode = NativeReversalMode::Direct;
     session.execution_config.native_ema.take_profit_ticks = 8.0;
     session.market.tick_size = Some(0.25);
     session.user_store.positions.insert(
@@ -362,6 +363,7 @@ fn protected_reversal_clears_live_strategy_orders_before_broker_strategy_entry()
     let mut session = test_session();
     session.execution_config.kind = StrategyKind::Native;
     session.execution_config.native_strategy = NativeStrategyKind::EmaCross;
+    session.execution_config.native_reversal_mode = NativeReversalMode::Direct;
     session.execution_config.native_ema.take_profit_ticks = 8.0;
     session.market.tick_size = Some(0.25);
     session.user_store.positions.insert(
@@ -439,6 +441,7 @@ fn protected_reversal_cancels_orphan_app_protection_before_broker_strategy_entry
     let mut session = test_session();
     session.execution_config.kind = StrategyKind::Native;
     session.execution_config.native_strategy = NativeStrategyKind::EmaCross;
+    session.execution_config.native_reversal_mode = NativeReversalMode::Direct;
     session.execution_config.native_ema.take_profit_ticks = 8.0;
     session.market.tick_size = Some(0.25);
     session.user_store.positions.insert(

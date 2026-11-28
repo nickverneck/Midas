@@ -101,6 +101,19 @@ pub(crate) fn search_replay_contracts(
 
 #[cfg(feature = "replay")]
 impl ReplayState {
+    pub(super) fn has_cached_raw_tick_source(&self) -> bool {
+        matches!(self.data, ReplayDataSource::CachedRawTicks { .. })
+    }
+
+    pub(super) fn minute_bars_from_replay_source(&self) -> Result<Vec<Bar>> {
+        if !self.has_cached_raw_tick_source() {
+            bail!(
+                "ATR/ADX replay gate requires cached raw ticks from the same dataset; server bars are unsupported"
+            );
+        }
+        self.bars_for_type(BarType::minute(1))
+    }
+
     /// Prepared replay may also use time bars deterministically derived from
     /// a cached raw-tick archive. Event/range construction remains excluded:
     /// its ordering/parity rules are materially different and are validated

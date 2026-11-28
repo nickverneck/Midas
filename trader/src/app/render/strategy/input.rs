@@ -333,6 +333,11 @@ impl App {
                     let _ = toggle_bool(&mut gate.flat_only_entries, key);
                 }
             }
+            Focus::EmaDirectionGateInverted => {
+                if let Some(gate) = self.native_direction_gate_mut() {
+                    let _ = toggle_bool(&mut gate.inverted, key);
+                }
+            }
             Focus::EmaDirectionGateExitBlockedCross => {
                 if let Some(gate) = self.native_direction_gate_mut() {
                     let _ = toggle_bool(&mut gate.exit_on_blocked_cross, key);

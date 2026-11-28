@@ -30,7 +30,6 @@ fn hosted_stream_setup_at_80_by_24_shows_scroll_cue_and_start_when_focused() {
     );
 }
 
-
 #[cfg(feature = "replay")]
 #[test]
 fn direct_stream_setup_names_hosted_account_and_strategy_choice_controls() {
@@ -61,7 +60,6 @@ fn direct_stream_setup_names_hosted_account_and_strategy_choice_controls() {
     assert!(!rendered.contains("Provider: Tradovate"));
     assert!(!rendered.contains("Environment: Simulation"));
 }
-
 
 #[cfg(feature = "replay")]
 #[test]
@@ -102,7 +100,6 @@ fn live_stream_contract_inspection_preserves_user_dates_and_open_end() {
     );
 }
 
-
 #[cfg(feature = "replay")]
 #[test]
 fn live_stream_allows_both_end_fields_blank_as_open_ended() {
@@ -133,7 +130,6 @@ fn live_stream_allows_both_end_fields_blank_as_open_ended() {
     );
 }
 
-
 #[cfg(feature = "replay")]
 #[test]
 fn live_stream_rejects_a_partial_end_window() {
@@ -161,7 +157,6 @@ fn live_stream_rejects_a_partial_end_window() {
         assert!(cmd_rx.try_recv().is_err());
     }
 }
-
 
 #[cfg(feature = "replay")]
 #[test]

@@ -19,7 +19,7 @@ fn strategy_setting_edit_updates_draft_without_service_command() {
 
     assert_eq!(
         app.strategy.native_reversal_mode,
-        NativeReversalMode::FlattenConfirmEnter
+        NativeReversalMode::FlattenEnter
     );
     assert!(
         cmd_rx.try_recv().is_err(),

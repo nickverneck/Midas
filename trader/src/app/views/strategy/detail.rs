@@ -124,6 +124,14 @@ impl App {
                             ))
                         },
                     ];
+                    let gate = &self.strategy.native_ema.direction_gate;
+                    detail.push(Line::from(format!(
+                        "EMA Direction Gate: {} inverted={} fast={} slow={}",
+                        bool_label(gate.enabled),
+                        bool_label(gate.inverted),
+                        gate.fast_length,
+                        gate.slow_length,
+                    )));
                     if show_protection {
                         let risk = if self.strategy.native_ema.use_trailing_stop {
                             format!(
@@ -186,6 +194,14 @@ impl App {
                             ))
                         },
                     ];
+                    let gate = &self.strategy.native_hma_cross.direction_gate;
+                    detail.push(Line::from(format!(
+                        "EMA Direction Gate: {} inverted={} fast={} slow={}",
+                        bool_label(gate.enabled),
+                        bool_label(gate.inverted),
+                        gate.fast_length,
+                        gate.slow_length,
+                    )));
                     if show_protection {
                         let risk = if self.strategy.native_hma_cross.use_trailing_stop {
                             format!(
@@ -265,6 +281,13 @@ impl App {
                             self.strategy.native_execution_path.label(),
                             self.strategy.native_reversal_mode.label(),
                         )),
+                        Line::from(format!(
+                            "EMA Direction Gate: {} inverted={} fast={} slow={}",
+                            bool_label(config.hma_cross.direction_gate.enabled),
+                            bool_label(config.hma_cross.direction_gate.inverted),
+                            config.hma_cross.direction_gate.fast_length,
+                            config.hma_cross.direction_gate.slow_length,
+                        )),
                         Line::from(""),
                         Line::from("Signal logic"),
                         Line::from("Base signal: fast HMA crosses above/below slow HMA."),
@@ -311,6 +334,13 @@ impl App {
                             self.strategy.native_signal_delay_bars,
                             self.strategy.native_execution_path.label(),
                             self.strategy.native_reversal_mode.label(),
+                        )),
+                        Line::from(format!(
+                            "EMA Direction Gate: {} inverted={} fast={} slow={}",
+                            bool_label(config.ema_cross.direction_gate.enabled),
+                            bool_label(config.ema_cross.direction_gate.inverted),
+                            config.ema_cross.direction_gate.fast_length,
+                            config.ema_cross.direction_gate.slow_length,
                         )),
                         Line::from(""),
                         Line::from("Signal logic"),

@@ -264,6 +264,7 @@ impl App {
             | Focus::EmaSlowLength
             | Focus::EmaInverted
             | Focus::EmaDirectionGateEnabled
+            | Focus::EmaDirectionGateInverted
             | Focus::EmaDirectionGateFlatOnly
             | Focus::EmaDirectionGateExitBlockedCross
             | Focus::EmaDirectionGateFastLength

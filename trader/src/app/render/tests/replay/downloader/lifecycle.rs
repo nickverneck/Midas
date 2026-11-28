@@ -44,7 +44,6 @@ fn replay_downloader_reports_progress_and_actual_cache_size() {
     assert_eq!(app.replay_downloader.actual_bytes, Some(40_411));
 }
 
-
 #[cfg(feature = "replay")]
 #[test]
 fn replay_downloader_ignores_every_stale_operation_event() {
@@ -114,7 +113,6 @@ fn replay_downloader_ignores_every_stale_operation_event() {
     assert_eq!(app.base_config.replay_cache_dir, cache_root);
 }
 
-
 #[cfg(feature = "replay")]
 #[test]
 fn replay_downloader_waits_for_escape_cancellation_before_leaving() {
@@ -147,7 +145,6 @@ fn replay_downloader_waits_for_escape_cancellation_before_leaving() {
     app.handle_key(key(KeyCode::Esc), &cmd_tx);
     assert_eq!(app.replay_view, ReplayView::Library);
 }
-
 
 #[cfg(feature = "replay")]
 #[test]
@@ -184,7 +181,6 @@ fn replay_downloader_invalidates_changed_lookups_but_preserves_active_new_workfl
         Some(active_download)
     );
 }
-
 
 #[cfg(feature = "replay")]
 #[test]
@@ -237,7 +233,6 @@ fn replay_downloader_escape_cannot_hide_an_in_progress_cache_commit() {
             .contains("cannot interrupt")
     );
 }
-
 
 #[cfg(feature = "replay")]
 #[test]
@@ -301,7 +296,6 @@ fn replay_downloader_downloading_f7_then_new_or_extend_preserves_active_operatio
     assert!(app.status.contains("press Esc to cancel or wait"));
 }
 
-
 #[cfg(feature = "replay")]
 #[test]
 fn replay_downloader_writing_cache_fkeys_reopen_and_retain_the_job() {
@@ -331,7 +325,6 @@ fn replay_downloader_writing_cache_fkeys_reopen_and_retain_the_job() {
         assert!(app.status.contains("wait for completion"));
     }
 }
-
 
 #[cfg(feature = "replay")]
 #[test]
@@ -393,7 +386,6 @@ fn replay_downloader_terminal_events_restore_normal_navigation_and_workflows() {
     }
 }
 
-
 #[cfg(feature = "replay")]
 #[test]
 fn replay_download_failure_preserves_active_cache_root_and_library() {
@@ -425,7 +417,6 @@ fn replay_download_failure_preserves_active_cache_root_and_library() {
     assert_eq!(app.replay_downloader.phase, ReplayDownloadPhase::Failed);
 }
 
-
 #[cfg(feature = "replay")]
 #[test]
 fn replay_downloader_remains_operable_at_eighty_by_twenty_four() {
@@ -452,7 +443,6 @@ fn replay_downloader_remains_operable_at_eighty_by_twenty_four() {
     assert!(rendered.contains("Exact Contract"));
     assert!(rendered.contains("Download Job"));
 }
-
 
 #[cfg(feature = "replay")]
 #[test]
@@ -482,7 +472,6 @@ fn replay_downloader_shows_cancellable_guidance_at_eighty_by_twenty_four() {
     assert!(!rows.iter().any(|row| row.contains("no cancellation")));
 }
 
-
 #[cfg(feature = "replay")]
 #[test]
 fn replay_downloader_shows_commit_guidance_at_eighty_by_twenty_four() {
@@ -510,7 +499,6 @@ fn replay_downloader_shows_commit_guidance_at_eighty_by_twenty_four() {
     );
     assert!(!rows.iter().any(|row| row.contains("no cancellation")));
 }
-
 
 #[cfg(feature = "replay")]
 #[test]

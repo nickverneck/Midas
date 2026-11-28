@@ -87,13 +87,15 @@ impl App {
             order.push(Focus::NativeReversalMode);
             order.push(Focus::NativeBlockoutEnabled);
             order.push(Focus::NativeBlockoutMinutes);
-            order.extend([
-                Focus::DailyWindowEnabled,
-                Focus::DailyWindowTimezone,
-                Focus::DailyWindowStart,
-                Focus::DailyWindowEnd,
-                Focus::FlattenAtSessionEnd,
-            ]);
+            order.push(Focus::DailyWindowEnabled);
+            if self.strategy.daily_window.enabled {
+                order.extend([
+                    Focus::DailyWindowTimezone,
+                    Focus::DailyWindowStart,
+                    Focus::DailyWindowEnd,
+                    Focus::FlattenAtSessionEnd,
+                ]);
+            }
             match self.strategy.native_strategy {
                 NativeStrategyKind::HmaAngle => {
                     order.extend([
@@ -127,6 +129,7 @@ impl App {
                         .expect("cross strategies have a direction gate");
                     if direction_gate.enabled {
                         order.extend([
+                            Focus::EmaDirectionGateInverted,
                             Focus::EmaDirectionGateFlatOnly,
                             Focus::EmaDirectionGateExitBlockedCross,
                             Focus::EmaDirectionGateFastLength,
@@ -167,6 +170,7 @@ impl App {
                         .is_some_and(|gate| gate.enabled)
                     {
                         order.extend([
+                            Focus::EmaDirectionGateInverted,
                             Focus::EmaDirectionGateFlatOnly,
                             Focus::EmaDirectionGateExitBlockedCross,
                             Focus::EmaDirectionGateFastLength,
@@ -203,6 +207,7 @@ impl App {
                         .is_some_and(|gate| gate.enabled)
                     {
                         order.extend([
+                            Focus::EmaDirectionGateInverted,
                             Focus::EmaDirectionGateFlatOnly,
                             Focus::EmaDirectionGateExitBlockedCross,
                             Focus::EmaDirectionGateFastLength,

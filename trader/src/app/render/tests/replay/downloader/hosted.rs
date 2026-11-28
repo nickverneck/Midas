@@ -79,7 +79,6 @@ fn hosted_market_replay_source_exposes_reset_warning_speed_and_capture_command()
     assert!(rendered.contains("End time UTC: 00:00 (HH:MM, exclusive)"));
 }
 
-
 #[cfg(feature = "replay")]
 #[test]
 fn hosted_market_replay_safety_context_fits_140_by_44_job_pane() {
@@ -118,7 +117,6 @@ fn hosted_market_replay_safety_context_fits_140_by_44_job_pane() {
     assert!(!rendered.contains("Range basis:"));
 }
 
-
 #[cfg(feature = "replay")]
 #[test]
 fn hosted_market_replay_rejects_non_increasing_utc_window() {
@@ -151,7 +149,6 @@ fn hosted_market_replay_rejects_non_increasing_utc_window() {
     );
     assert!(cmd_rx.try_recv().is_err());
 }
-
 
 #[cfg(feature = "replay")]
 #[test]

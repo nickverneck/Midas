@@ -13,6 +13,9 @@ pub struct EmaCrossoverGateConfig {
     pub enabled: bool,
     pub fast_length: usize,
     pub slow_length: usize,
+    /// Swap which execution side is permitted by the gate. EMA state and
+    /// trigger-vs-gate relative-position checks remain unchanged.
+    pub inverted: bool,
     /// Only enter on execution crosses while flat. Crosses during an open
     /// position are ignored so TP, SL, or trailing protection exits it.
     pub flat_only_entries: bool,
@@ -28,6 +31,7 @@ impl Default for EmaCrossoverGateConfig {
             enabled: false,
             fast_length: 50,
             slow_length: 200,
+            inverted: false,
             // Pine's pyramiding=0 entry logic reverses on an allowed opposite
             // cross, so flat-only is an opt-in extension rather than default.
             flat_only_entries: false,
@@ -129,7 +133,7 @@ pub fn filter_position_entry_signals(
     let trigger_fast = trigger_fast.filter(|value| value.is_finite());
     let trigger_slow = trigger_slow.filter(|value| value.is_finite());
     let geometry = gate_fast.zip(gate_slow).zip(trigger_fast.zip(trigger_slow));
-    let (allow_long, allow_short) = if gate.ready {
+    let (mut allow_long, mut allow_short) = if gate.ready {
         if let Some(((gate_fast, gate_slow), (trigger_fast, trigger_slow))) = geometry {
             let gate_top = gate_fast.max(gate_slow);
             let gate_bottom = gate_fast.min(gate_slow);
@@ -143,6 +147,9 @@ pub fn filter_position_entry_signals(
     } else {
         (false, false)
     };
+    if config.inverted {
+        std::mem::swap(&mut allow_long, &mut allow_short);
+    }
 
     let blocked_buy = buy && !allow_long;
     let blocked_sell = sell && !allow_short;
@@ -160,29 +167,18 @@ pub fn filter_position_entry_signals(
         };
     }
 
-    let (buy, sell, hold_reason) = if !gate.ready {
-        (false, false, Some("directional_ema_gate_warming_up"))
+    let hold_reason = if !gate.ready {
+        Some("directional_ema_gate_warming_up")
     } else if geometry.is_none() {
-        (false, false, Some("directional_ema_gate_unresolved"))
-    } else if gate.bullish {
-        (
-            buy && allow_long,
-            false,
-            blocked_buy
-                .then_some("directional_ema_gate_blocks_long")
-                .or_else(|| blocked_sell.then_some("directional_ema_gate_blocks_short")),
-        )
-    } else if gate.bearish {
-        (
-            false,
-            sell && allow_short,
-            blocked_buy
-                .then_some("directional_ema_gate_blocks_long")
-                .or_else(|| blocked_sell.then_some("directional_ema_gate_blocks_short")),
-        )
+        Some("directional_ema_gate_unresolved")
     } else {
-        (false, false, Some("directional_ema_gate_unresolved"))
+        blocked_buy
+            .then_some("directional_ema_gate_blocks_long")
+            .or_else(|| blocked_sell.then_some("directional_ema_gate_blocks_short"))
     };
+
+    let buy = buy && allow_long;
+    let sell = sell && allow_short;
 
     if config.flat_only_entries && current_side.is_some() && (buy || sell) {
         EmaGateFilterResult {
@@ -298,6 +294,66 @@ mod tests {
                 hold_reason: Some("directional_ema_gate_blocks_long"),
             }
         );
+    }
+
+    #[test]
+    fn inverted_gate_swaps_the_permitted_execution_side_without_changing_geometry() {
+        let config = EmaCrossoverGateConfig {
+            enabled: true,
+            ..EmaCrossoverGateConfig::default()
+        };
+
+        let normal = filter_position_entry_signals(
+            &config,
+            bullish_gate(),
+            true,
+            false,
+            None,
+            Some(14.0),
+            Some(13.0),
+        );
+        assert!(normal.buy);
+        assert!(!normal.sell);
+
+        let inverted_config = EmaCrossoverGateConfig {
+            inverted: true,
+            ..config
+        };
+        let inverted = filter_position_entry_signals(
+            &inverted_config,
+            bullish_gate(),
+            false,
+            true,
+            None,
+            Some(14.0),
+            Some(13.0),
+        );
+        assert!(!inverted.buy);
+        assert!(inverted.sell);
+        assert_eq!(inverted.hold_reason, None);
+
+        let inverted_short_setup = filter_position_entry_signals(
+            &inverted_config,
+            bearish_gate(),
+            true,
+            false,
+            None,
+            Some(8.0),
+            Some(9.0),
+        );
+        assert!(inverted_short_setup.buy);
+        assert!(!inverted_short_setup.sell);
+    }
+
+    #[test]
+    fn missing_inversion_field_defaults_off_for_saved_configs() {
+        let config: EmaCrossoverGateConfig = serde_json::from_value(serde_json::json!({
+            "enabled": true,
+            "fast_length": 10,
+            "slow_length": 30
+        }))
+        .unwrap();
+        assert!(!config.inverted);
     }
 
     #[test]

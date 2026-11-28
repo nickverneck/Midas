@@ -1,5 +1,5 @@
-mod gates;
 mod arming;
+mod gates;
 mod protection;
 mod readiness;
 mod setup;

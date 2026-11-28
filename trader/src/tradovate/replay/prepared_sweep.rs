@@ -41,6 +41,7 @@ pub(crate) struct PreparedEmaSweepInputs {
     /// traces can use the same boundary without copying the frame set.
     pub(crate) signal_start: usize,
     pub(crate) signal_bars: Arc<[Bar]>,
+    regime_contexts: Arc<[super::regime_context::MinuteRegimeContext]>,
     traces: Arc<BTreeMap<(usize, usize), Arc<EmaCrossTrace>>>,
     hma_traces: Arc<BTreeMap<(usize, usize), Arc<EmaCrossTrace>>>,
     ema_gate_traces: Arc<BTreeMap<(usize, usize), Arc<EmaCrossTrace>>>,
@@ -481,6 +482,33 @@ pub(crate) fn prepare_ema_sweep_inputs(
     let signal_bars: Arc<[Bar]> = Arc::from(
         transform_bars_for_candle_mode(&frames.bars, frames.candle_mode).into_boxed_slice(),
     );
+    let regime_contexts: Arc<[super::regime_context::MinuteRegimeContext]> = if children
+        .iter()
+        .any(|child| child.replay_regime_gate.enabled)
+    {
+        if !replay.has_cached_raw_tick_source() {
+            bail!("ATR/ADX regime gate requires cached raw ticks from this replay dataset");
+        }
+        let contexts = super::regime_context::build_minute_regime_contexts(
+            &replay.minute_bars_from_replay_source()?,
+        );
+        let evaluation_start_ns = replay
+            .evaluation_start_ns()?
+            .context("ATR/ADX regime gate requires a bounded evaluation start")?;
+        for child in children
+            .iter()
+            .filter(|child| child.replay_regime_gate.enabled)
+        {
+            super::regime_context::validate_regime_warmup(
+                &contexts,
+                evaluation_start_ns,
+                child.replay_regime_gate.gate,
+            )?;
+        }
+        Arc::from(contexts.into_boxed_slice())
+    } else {
+        Arc::from([])
+    };
     let signal_start = replay
         .evaluation_start_ns()
         .ok()
@@ -690,6 +718,7 @@ pub(crate) fn prepare_ema_sweep_inputs(
         replay,
         signal_start,
         signal_bars,
+        regime_contexts,
         traces: Arc::new(traces),
         hma_traces: Arc::new(hma_traces),
         ema_gate_traces: Arc::new(ema_gate_traces),
@@ -777,6 +806,7 @@ impl PreparedEmaSweepInputs {
         config: &AppConfig,
         child: &ReplaySweepChildSpec,
     ) -> Result<(), String> {
+        validate_regime_trigger_bar_type(child.bar_type, child.replay_regime_gate.enabled)?;
         if !replay.has_prepared_time_bar_source()
             || (!child.bar_type.is_time_based() && !child.bar_type.is_range())
         {
@@ -853,6 +883,30 @@ impl PreparedEmaSweepInputs {
     }
 }
 
+fn validate_regime_trigger_bar_type(
+    bar_type: crate::broker::BarType,
+    regime_gate_enabled: bool,
+) -> Result<(), String> {
+    if regime_gate_enabled && bar_type.is_time_based() {
+        return Err(
+            "prepared regime gates currently require range trigger bars; time-bar close decision timestamps are not modeled"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn regime_orientation_overrides_base_inversion(child: &ReplaySweepChildSpec) -> bool {
+    use super::regime_context::{RegimeGate, RegimeMode};
+
+    child.replay_regime_gate.enabled
+        && child.replay_regime_gate.mode == RegimeMode::Orientation
+        && matches!(
+            child.replay_regime_gate.gate,
+            RegimeGate::Atr100Slope { .. } | RegimeGate::Adx14Slope { .. }
+        )
+}
+
 /// The prepared kernel's execution/ledger code is indicator-agnostic once a
 /// crossover trace has been materialized.  Reuse that kernel for HMA by
 /// mapping the HMA protection fields into the existing EMA-shaped config;
@@ -871,7 +925,11 @@ pub(crate) fn prepared_hma_child_as_ema(child: &ReplaySweepChildSpec) -> ReplayS
         fast_length: hma.fast_length,
         slow_length: hma.slow_length,
         direction_gate: hma.direction_gate.clone(),
-        inverted: hma.inverted,
+        inverted: if regime_orientation_overrides_base_inversion(child) {
+            false
+        } else {
+            hma.inverted
+        },
         take_profit_ticks: hma.take_profit_ticks,
         stop_loss_ticks: hma.stop_loss_ticks,
         use_trailing_stop: hma.use_trailing_stop,
@@ -1037,7 +1095,14 @@ fn run_prepared_ema_candidate_with_adx_gate(
     inputs
         .supports(replay, config, child)
         .map_err(|reason| anyhow::anyhow!(reason))?;
-    let strategy = &child.resolved_strategy;
+    let mut oriented_strategy;
+    let strategy = if regime_orientation_overrides_base_inversion(child) {
+        oriented_strategy = child.resolved_strategy.clone();
+        oriented_strategy.native_ema.inverted = false;
+        &oriented_strategy
+    } else {
+        &child.resolved_strategy
+    };
     let ema = &strategy.native_ema;
     let trace = inputs
         .traces
@@ -1154,6 +1219,24 @@ fn run_prepared_ema_candidate_with_adx_gate(
             .unwrap_or_default();
         let raw_buy = trace.raw_buy[signal_index];
         let raw_sell = trace.raw_sell[signal_index];
+        let regime = child.replay_regime_gate;
+        let context = regime
+            .enabled
+            .then(|| {
+                super::regime_context::context_before_decision(&inputs.regime_contexts, bar.ts_ns)
+            })
+            .flatten();
+        let (raw_buy, raw_sell) = if regime.enabled {
+            super::regime_context::gate_entry_signal(
+                raw_buy,
+                raw_sell,
+                regime.gate,
+                regime.mode,
+                context,
+            )
+        } else {
+            (raw_buy, raw_sell)
+        };
         let raw_direction = if raw_buy {
             Some(1)
         } else if raw_sell {
@@ -1287,6 +1370,8 @@ fn run_prepared_ema_candidate_with_adx_gate(
                 markov_decision.as_ref(),
                 effective_inverted,
                 direction_gate,
+                regime,
+                context,
             );
             continue;
         }
@@ -1315,6 +1400,8 @@ fn run_prepared_ema_candidate_with_adx_gate(
                     markov_decision.as_ref(),
                     effective_inverted,
                     direction_gate,
+                    regime,
+                    context,
                 );
             }
             continue;
@@ -1356,6 +1443,8 @@ fn run_prepared_ema_candidate_with_adx_gate(
                     markov_decision.as_ref(),
                     effective_inverted,
                     direction_gate,
+                    regime,
+                    context,
                 );
             } else {
                 append_diagnostic(
@@ -1372,6 +1461,8 @@ fn run_prepared_ema_candidate_with_adx_gate(
                     markov_decision.as_ref(),
                     effective_inverted,
                     direction_gate,
+                    regime,
+                    context,
                 );
             }
             continue;
@@ -1392,6 +1483,8 @@ fn run_prepared_ema_candidate_with_adx_gate(
                 markov_decision.as_ref(),
                 effective_inverted,
                 direction_gate,
+                regime,
+                context,
             );
             continue;
         };
@@ -1414,6 +1507,8 @@ fn run_prepared_ema_candidate_with_adx_gate(
                 markov_decision.as_ref(),
                 effective_inverted,
                 direction_gate,
+                regime,
+                context,
             );
             continue;
         }
@@ -1437,6 +1532,8 @@ fn run_prepared_ema_candidate_with_adx_gate(
                 markov_decision.as_ref(),
                 effective_inverted,
                 direction_gate,
+                regime,
+                context,
             );
             continue;
         }
@@ -1480,6 +1577,8 @@ fn run_prepared_ema_candidate_with_adx_gate(
             markov_decision.as_ref(),
             effective_inverted,
             direction_gate,
+            regime,
+            context,
         );
     }
 
@@ -2087,19 +2186,32 @@ fn append_diagnostic(
     markov: Option<&MarkovOrientationDecision>,
     effective_inverted: bool,
     direction_gate: Option<EmaCrossoverGateEvaluation>,
+    regime: super::regime_context::ReplayRegimeSweepConfig,
+    regime_context: Option<&super::regime_context::MinuteRegimeContext>,
 ) {
     let Some(bar) = bars.get(signal_index) else {
         return;
     };
     let raw_buy = trace.raw_buy.get(signal_index).copied().unwrap_or(false);
     let raw_sell = trace.raw_sell.get(signal_index).copied().unwrap_or(false);
+    let (regime_buy, regime_sell) = if regime.enabled {
+        super::regime_context::gate_entry_signal(
+            raw_buy,
+            raw_sell,
+            regime.gate,
+            regime.mode,
+            regime_context,
+        )
+    } else {
+        (raw_buy, raw_sell)
+    };
     let (effective_buy, effective_sell) =
         if markov.is_some_and(|decision| decision.effective_inverted.is_none()) {
             (false, false)
         } else if effective_inverted {
-            (raw_sell, raw_buy)
+            (regime_sell, regime_buy)
         } else {
-            (raw_buy, raw_sell)
+            (regime_buy, regime_sell)
         };
     let current_side = if current_qty > 0 {
         Some(crate::strategies::PositionSide::Long)
@@ -2119,12 +2231,14 @@ fn append_diagnostic(
     );
     let effective_buy = gate_result.buy;
     let effective_sell = gate_result.sell;
-    let signal = if gate_result.exit_position {
+    let signal = if decision == "dispatching" && target_qty == Some(0) {
         "Exit Position"
-    } else if effective_buy {
+    } else if decision == "dispatching" && target_qty.is_some_and(|target| target > 0) {
         "Enter Long"
-    } else if effective_sell {
+    } else if decision == "dispatching" && target_qty.is_some_and(|target| target < 0) {
         "Enter Short"
+    } else if decision == "blocked" {
+        "Blocked"
     } else {
         "Hold"
     };
@@ -2135,6 +2249,25 @@ fn append_diagnostic(
     } else {
         "none"
     };
+    let regime_blocked = regime.enabled && (raw_buy || raw_sell) && !regime_buy && !regime_sell;
+    let regime_flipped = regime.enabled
+        && (raw_buy != raw_sell)
+        && (regime_buy == raw_sell)
+        && (regime_sell == raw_buy);
+    let regime_audit = if regime_blocked {
+        Some("replay regime blocked crossover")
+    } else if regime_flipped {
+        Some("replay regime flipped crossover direction")
+    } else {
+        None
+    };
+    let gate_reason = regime_audit
+        .map(|audit| format!("{audit}; {gate_reason}"))
+        .unwrap_or_else(|| gate_reason.to_string());
+    let gate_reason = gate_result
+        .hold_reason
+        .map(|reason| format!("{gate_reason}; {reason}"))
+        .unwrap_or(gate_reason);
     let effective_signal = if effective_buy {
         "buy"
     } else if effective_sell {
@@ -2166,18 +2299,18 @@ fn append_diagnostic(
         effective_position_qty: current_qty,
         target_qty,
         decision: decision.to_string(),
-        gate_reason: format_markov_audit(
-            gate_result.hold_reason.unwrap_or(gate_reason),
-            markov,
-        ),
-        order_action: target_qty.map(|target| {
+        gate_reason: format_markov_audit(&gate_reason, markov),
+        order_action: (decision == "dispatching").then_some(target_qty).flatten().map(|target| {
             if target > current_qty {
                 "Buy".to_string()
             } else {
                 "Sell".to_string()
             }
         }),
-        order_qty: target_qty.map(|target| target.saturating_sub(current_qty).abs()),
+        order_qty: (decision == "dispatching")
+            .then_some(target_qty)
+            .flatten()
+            .map(|target| target.saturating_sub(current_qty).abs()),
         indicator_name: "EMA".to_string(),
         previous_fast_indicator: trace
             .previous_fast
@@ -2201,11 +2334,8 @@ fn append_diagnostic(
             .filter(|v| v.is_finite()),
         auxiliary_name: None,
         auxiliary_value: None,
-        hold_reason: (signal == "Hold").then(|| {
-            format_markov_audit(
-                gate_result.hold_reason.unwrap_or(gate_reason),
-                markov,
-            )
+        hold_reason: (signal == "Hold" || signal == "Blocked").then(|| {
+            format_markov_audit(&gate_reason, markov)
         }),
         strategy_detail: format!(
             "EMA {} / {} | inverted {}{}",
@@ -2258,6 +2388,48 @@ fn format_markov_audit(base: &str, markov: Option<&MarkovOrientationDecision>) -
 mod tests {
     use super::*;
 
+    fn diagnostic_for_regime_case(
+        regime: super::super::regime_context::ReplayRegimeSweepConfig,
+        context: Option<&super::super::regime_context::MinuteRegimeContext>,
+        effective_inverted: bool,
+        current_qty: i32,
+        target_qty: Option<i32>,
+        decision: &str,
+    ) -> ReplaySignalDiagnostic {
+        let bar = bar(100, 100.0, 101.0, 99.0, 100.5);
+        let trace = EmaCrossTrace {
+            fast_length: 10,
+            slow_length: 30,
+            previous_fast: Arc::from([99.0]),
+            previous_slow: Arc::from([100.0]),
+            fast: Arc::from([101.0]),
+            slow: Arc::from([100.0]),
+            raw_buy: Arc::from([true]),
+            raw_sell: Arc::from([false]),
+        };
+        let mut strategy = crate::strategy::ExecutionStrategyConfig::default();
+        strategy.native_strategy = crate::strategy::NativeStrategyKind::EmaCross;
+        let mut state = KernelState::new();
+        append_diagnostic(
+            &mut state,
+            &trace,
+            &[bar],
+            0,
+            0,
+            current_qty,
+            &strategy,
+            target_qty,
+            decision,
+            "test execution decision",
+            None,
+            effective_inverted,
+            None,
+            regime,
+            context,
+        );
+        state.diagnostics.pop().expect("diagnostic appended")
+    }
+
     fn replay_child_with_strategy(
         resolved_strategy: crate::strategy::ExecutionStrategyConfig,
     ) -> ReplaySweepChildSpec {
@@ -2282,7 +2454,174 @@ mod tests {
             initial_capital: defaults.initial_capital,
             margin: defaults.margin,
             replay_markov_orientation_gate: defaults.replay_markov_orientation_gate,
+            replay_regime_gate: defaults.replay_regime_gate,
         }
+    }
+
+    #[test]
+    fn regime_orientation_diagnostic_flips_raw_buy_to_short_when_base_is_normal() {
+        use super::super::regime_context::{
+            MinuteRegimeContext, RegimeGate, RegimeMode, ReplayRegimeSweepConfig, SlopeDirection,
+        };
+        let context = MinuteRegimeContext {
+            completion_ns: 90,
+            atr100: None,
+            previous_atr100: None,
+            adx14: Some(18.0),
+            previous_adx14: Some(19.0),
+        };
+        let diagnostic = diagnostic_for_regime_case(
+            ReplayRegimeSweepConfig {
+                enabled: true,
+                mode: RegimeMode::Orientation,
+                gate: RegimeGate::Adx14Slope {
+                    permission: SlopeDirection::Rising,
+                    minimum: None,
+                },
+            },
+            Some(&context),
+            false,
+            0,
+            Some(-1),
+            "dispatching",
+        );
+
+        assert_eq!(diagnostic.raw_signal, "buy");
+        assert_eq!(diagnostic.effective_signal, "sell");
+        assert!(!diagnostic.effective_buy_signal);
+        assert!(diagnostic.effective_sell_signal);
+        assert_eq!(diagnostic.signal, "Enter Short");
+        assert_eq!(diagnostic.target_qty, Some(-1));
+        assert_eq!(diagnostic.order_action.as_deref(), Some("Sell"));
+        assert!(diagnostic.gate_reason.contains("regime flipped"));
+    }
+
+    #[test]
+    fn regime_orientation_diagnostic_composes_with_base_inversion() {
+        use super::super::regime_context::{
+            MinuteRegimeContext, RegimeGate, RegimeMode, ReplayRegimeSweepConfig, SlopeDirection,
+        };
+        let context = MinuteRegimeContext {
+            completion_ns: 90,
+            atr100: None,
+            previous_atr100: None,
+            adx14: Some(18.0),
+            previous_adx14: Some(19.0),
+        };
+        let diagnostic = diagnostic_for_regime_case(
+            ReplayRegimeSweepConfig {
+                enabled: true,
+                mode: RegimeMode::Orientation,
+                gate: RegimeGate::Adx14Slope {
+                    permission: SlopeDirection::Rising,
+                    minimum: None,
+                },
+            },
+            Some(&context),
+            true,
+            0,
+            Some(1),
+            "dispatching",
+        );
+
+        assert_eq!(diagnostic.raw_signal, "buy");
+        assert_eq!(diagnostic.effective_signal, "buy");
+        assert!(diagnostic.effective_buy_signal);
+        assert!(!diagnostic.effective_sell_signal);
+        assert_eq!(diagnostic.signal, "Enter Long");
+        assert_eq!(diagnostic.target_qty, Some(1));
+        assert_eq!(diagnostic.order_action.as_deref(), Some("Buy"));
+        assert!(diagnostic.gate_reason.contains("regime flipped"));
+    }
+
+    #[test]
+    fn regime_permission_diagnostic_marks_block_and_has_no_effective_target() {
+        use super::super::regime_context::{
+            MinuteRegimeContext, RegimeGate, RegimeMode, ReplayRegimeSweepConfig, SlopeDirection,
+        };
+        let context = MinuteRegimeContext {
+            completion_ns: 90,
+            atr100: Some(2.0),
+            previous_atr100: Some(1.0),
+            adx14: None,
+            previous_adx14: None,
+        };
+        let diagnostic = diagnostic_for_regime_case(
+            ReplayRegimeSweepConfig {
+                enabled: true,
+                mode: RegimeMode::Permission,
+                gate: RegimeGate::Atr100Slope {
+                    permission: SlopeDirection::Falling,
+                },
+            },
+            Some(&context),
+            false,
+            0,
+            None,
+            "no_target",
+        );
+
+        assert_eq!(diagnostic.raw_signal, "buy");
+        assert_eq!(diagnostic.effective_signal, "none");
+        assert!(!diagnostic.effective_buy_signal);
+        assert!(!diagnostic.effective_sell_signal);
+        assert_eq!(diagnostic.signal, "Hold");
+        assert_eq!(diagnostic.target_qty, None);
+        assert!(diagnostic.gate_reason.contains("regime blocked"));
+    }
+
+    #[test]
+    fn regime_flip_while_already_short_is_a_hold_not_a_second_entry() {
+        use super::super::regime_context::{
+            MinuteRegimeContext, RegimeGate, RegimeMode, ReplayRegimeSweepConfig, SlopeDirection,
+        };
+        let context = MinuteRegimeContext {
+            completion_ns: 90,
+            atr100: None,
+            previous_atr100: None,
+            adx14: Some(18.0),
+            previous_adx14: Some(19.0),
+        };
+        let diagnostic = diagnostic_for_regime_case(
+            ReplayRegimeSweepConfig {
+                enabled: true,
+                mode: RegimeMode::Orientation,
+                gate: RegimeGate::Adx14Slope {
+                    permission: SlopeDirection::Rising,
+                    minimum: None,
+                },
+            },
+            Some(&context),
+            false,
+            -1,
+            None,
+            "no_target",
+        );
+
+        assert_eq!(diagnostic.effective_signal, "sell");
+        assert_eq!(diagnostic.signal, "Hold");
+        assert_eq!(diagnostic.target_qty, None);
+        assert_eq!(diagnostic.order_action, None);
+        assert_eq!(diagnostic.order_qty, None);
+    }
+
+    #[test]
+    fn blocked_window_diagnostic_keeps_proposal_but_reports_no_order() {
+        use super::super::regime_context::ReplayRegimeSweepConfig;
+        let diagnostic = diagnostic_for_regime_case(
+            ReplayRegimeSweepConfig::default(),
+            None,
+            false,
+            0,
+            Some(1),
+            "blocked",
+        );
+
+        assert_eq!(diagnostic.effective_signal, "buy");
+        assert_eq!(diagnostic.signal, "Blocked");
+        assert_eq!(diagnostic.target_qty, Some(1));
+        assert_eq!(diagnostic.order_action, None);
+        assert_eq!(diagnostic.order_qty, None);
     }
 
     fn bar(ts_ns: i64, open: f64, high: f64, low: f64, close: f64) -> Bar {
@@ -2399,6 +2738,35 @@ mod tests {
         );
         let prepared = prepared_hma_child_as_ema(&child);
         assert_eq!(prepared.resolved_strategy.native_ema.direction_gate, gate);
+    }
+
+    #[test]
+    fn regime_orientation_candidates_start_from_raw_normal_orientation() {
+        let mut strategy = crate::strategy::ExecutionStrategyConfig::default();
+        strategy.native_strategy = crate::strategy::NativeStrategyKind::HmaCross;
+        strategy.native_hma_cross.inverted = true;
+        let mut child = replay_child_with_strategy(strategy);
+        child.replay_regime_gate = super::super::regime_context::ReplayRegimeSweepConfig {
+            enabled: true,
+            mode: super::super::regime_context::RegimeMode::Orientation,
+            gate: super::super::regime_context::RegimeGate::Atr100Slope {
+                permission: super::super::regime_context::SlopeDirection::Rising,
+            },
+        };
+        assert!(
+            !prepared_hma_child_as_ema(&child)
+                .resolved_strategy
+                .native_ema
+                .inverted
+        );
+
+        child.replay_regime_gate.enabled = false;
+        assert!(
+            prepared_hma_child_as_ema(&child)
+                .resolved_strategy
+                .native_ema
+                .inverted
+        );
     }
 
     #[test]

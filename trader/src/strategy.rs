@@ -681,7 +681,7 @@ fn default_native_execution_path() -> NativeExecutionPath {
 }
 
 fn default_native_reversal_mode() -> NativeReversalMode {
-    NativeReversalMode::Direct
+    NativeReversalMode::FlattenConfirmEnter
 }
 
 fn default_blockout_enabled() -> bool {
@@ -700,7 +700,7 @@ impl Default for ExecutionStrategyConfig {
             native_signal_timing: NativeSignalTiming::ClosedBar,
             native_signal_delay_bars: 0,
             native_execution_path: NativeExecutionPath::Guarded,
-            native_reversal_mode: NativeReversalMode::Direct,
+            native_reversal_mode: NativeReversalMode::FlattenConfirmEnter,
             blockout_enabled: true,
             blockout_minutes_before_close: DEFAULT_BLOCKOUT_MINUTES_BEFORE_CLOSE,
             daily_window: StrategyDailyWindow::default(),
@@ -855,7 +855,7 @@ impl StrategyState {
             native_signal_timing: NativeSignalTiming::ClosedBar,
             native_signal_delay_bars: 0,
             native_execution_path: NativeExecutionPath::Guarded,
-            native_reversal_mode: NativeReversalMode::Direct,
+            native_reversal_mode: NativeReversalMode::FlattenConfirmEnter,
             blockout_enabled: true,
             blockout_minutes_before_close: DEFAULT_BLOCKOUT_MINUTES_BEFORE_CLOSE,
             daily_window: StrategyDailyWindow::default(),
@@ -1214,6 +1214,18 @@ mod market_history_tests {
     use super::*;
 
     #[test]
+    fn flatten_confirm_enter_is_the_default_reversal_mode() {
+        assert_eq!(
+            ExecutionStrategyConfig::default().native_reversal_mode,
+            NativeReversalMode::FlattenConfirmEnter
+        );
+        assert_eq!(
+            StrategyState::new().native_reversal_mode,
+            NativeReversalMode::FlattenConfirmEnter
+        );
+    }
+
+    #[test]
     fn lua_source_and_limits_round_trip_in_execution_config() {
         let mut config = ExecutionStrategyConfig::default();
         config.kind = StrategyKind::Lua;
@@ -1306,7 +1318,15 @@ mod daily_window_tests {
     fn old_execution_config_defaults_daily_window_off() {
         let mut value = serde_json::to_value(ExecutionStrategyConfig::default()).unwrap();
         value.as_object_mut().unwrap().remove("daily_window");
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("native_reversal_mode");
         let restored: ExecutionStrategyConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            restored.native_reversal_mode,
+            NativeReversalMode::FlattenConfirmEnter
+        );
         assert!(!restored.daily_window.enabled);
         assert_eq!(restored.daily_window.timezone, "America/New_York");
         assert_eq!(restored.daily_window.start_local, "08:30");
