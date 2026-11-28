@@ -18,7 +18,7 @@
  type Dataset={id:string;display_name:string;provider:string;environment:string;instrument:{symbol?:string;name?:string;[key:string]:unknown};coverage:Record<string,unknown>;source_status:string;series:Series[]};
  type Catalog={datasets:Dataset[];warnings:string[]}; type CacheBar={timestamp_ns:string;open:number;high:number;low:number;close:number;volume:number|null}; type CachePage={dataset_id:string;series:Series;source_status:string;offset:number;limit:number;total:number;bars:CacheBar[]};
  type Sweep={id:string;name:string;sweepId:string;datasetViewId?:string}; type StrategyJob={id:string;operation:'validate'|'run'|'rank'|'lua-validate'|'lua-run';sweepId:string;status:'queued'|'running'|'complete'|'failed'|'cancelled';createdAt:string;updatedAt:string;progress?:unknown;result?:unknown;error?:string;metric?:string}; type StrategyCatalog={sweeps:Sweep[];jobs:StrategyJob[]};
- let activePanel: 'strategy' | 'results' = 'strategy'; let showTools=false; let showAnalysis=false; let chartEl:HTMLDivElement; let chart:IChartApi|undefined; let candleSeries:any; let chartSource=''; let raw:Candle[]=[]; let chartTimestampLabels=new Map<number,string>(); let csvName=''; let csvError=''; let symbol='—'; let timeframe='5 min'; let barType='Time bars'; let strategy='EMA crossover'; let source='Upload CSV'; let saved:Saved[]=[]; let configName='Untitled workspace'; let toast=''; let showSaved=false; let heikin=false;
+ let showTools=false; let showAnalysis=false; let showResultsMenu=false; let chartEl:HTMLDivElement; let chart:IChartApi|undefined; let candleSeries:any; let chartSource=''; let raw:Candle[]=[]; let chartTimestampLabels=new Map<number,string>(); let csvName=''; let csvError=''; let symbol='—'; let timeframe='5 min'; let barType='Time bars'; let strategy='EMA crossover'; let source='Upload CSV'; let saved:Saved[]=[]; let configName='Untitled workspace'; let toast=''; let showSaved=false; let heikin=false;
  let toolsDialog: HTMLDialogElement | undefined;
  let analysisDialog: HTMLDialogElement | undefined;
  let providerDialog: HTMLDialogElement | undefined;
@@ -87,13 +87,14 @@
 <div class="shell">
 	<aside class="rail" aria-label="Workspace tools">
 		<a class="brand" href="/" aria-label="Midas home"><span class="brand-mark">M</span><span>MIDAS</span></a>
-		<div class="rail-bottom"><div class="avatar">MN</div></div>
+		<div class="rail-bottom"><button class="rail-results" type="button" aria-label="Open results side menu" aria-expanded={showResultsMenu} title="Results" onclick={() => showResultsMenu = !showResultsMenu}><BarChart3 size={16}/></button><div class="avatar">MN</div></div>
 	</aside>
 	<main class="main" id="workspace">
 		<div class="content">
 			{#if showSaved}<section class="saved"><div class="saved-head"><div><b>Saved workspaces</b><p>Stored in this browser on this device.</p></div><button class="icon" aria-label="Close" onclick={()=>showSaved=false}>×</button></div>{#if !saved.length}<div class="empty-saved">No saved workspaces yet. Save this setup to return later.</div>{:else}{#each saved as x}<div class="saved-item"><button class="saved-name" onclick={()=>restore(x)}><b>{x.name}</b><span>{x.symbol} · {x.timeframe} · {x.strategy}</span></button><small>{x.updated}</small><button class="icon" aria-label="Delete saved workspace" onclick={()=>removeSaved(x.id)}><Trash2 size={15}/></button></div>{/each}{/if}</section>{/if}
 
-		<div class="grid workspace-grid" class:has-active-job={!!activeJob}>
+		<div class="workspace-layout" class:has-active-job={!!activeJob} class:show-results-menu={showResultsMenu}>
+		<div class="grid workspace-grid">
 	<section class="panel chart-panel">
 		<div class="chart-head">
 			<div class="chart-heading">
@@ -176,19 +177,12 @@
 		</div>
 		<div class="chart-foot"><span><i></i>{source === 'Provider snapshot' ? (providerBars.length ? `Provider stream · ${providerStatus} · freshness unknown` : `Provider stream ${providerStatus}`) : source === 'Live engine' ? (liveBars.length ? `Engine snapshot · ${liveStale ? 'stale' : 'observer current'} · broker freshness unknown` : liveStatus === 'connected' ? 'Engine connected · no bars in snapshot' : 'Engine disconnected') : raw.length ? (source === 'Stored cache' ? 'Stored cache bars' : 'CSV loaded locally') : cacheLoading ? 'Reading stored cache' : cacheError ? 'Stored cache error' : 'No bars loaded'}</span><span><a href="https://www.tradingview.com/" target="_blank" rel="noreferrer">Lightweight Charts™ by TradingView</a></span></div>
 	</section>
-	<section class="panel setup strategy-dock" aria-label="Backtest strategy and results">
+		<section class="panel setup strategy-dock" aria-label="Strategy">
 		<header class="dock-header">
-			<div class="dock-title"><div class="kicker">OFFLINE REPLAY</div><h2>{activePanel === 'strategy' ? 'Strategy' : 'Results'}</h2></div>
-			<nav class="dock-tabs" aria-label="Backtest panels">
-				<button class:active={activePanel === 'strategy'} type="button" aria-pressed={activePanel === 'strategy'} onclick={() => activePanel = 'strategy'}>Strategy</button>
-				<button class:active={activePanel === 'results'} type="button" aria-pressed={activePanel === 'results'} onclick={() => activePanel = 'results'}>Results</button>
-			</nav>
-			{#if activePanel === 'strategy'}
+				<div class="dock-title"><div class="kicker">OFFLINE REPLAY</div><h2>Strategy</h2></div>
 				<button class="btn secondary dock-editor" type="button" aria-label="Open sweep and script editors" title="Open sweep and script editors" onclick={openTools}><SlidersHorizontal size={14}/><span>Sweep and script editors</span></button>
-			{/if}
 		</header>
 		<div class="dock-body">
-			{#if activePanel === 'strategy'}
 				<div class="strategy-controls">
 					<input class="strategy-search" type="search" bind:value={strategySearch} placeholder="Search specs…" aria-label="Search native sweep specs" disabled={strategyLoading || !sweeps.length || !!activeJob}/>
 					<select class="strategy-spec" bind:value={strategySweepId} aria-label="Existing native sweep spec" disabled={strategyLoading || !sweeps.length || !!activeJob}>
@@ -197,22 +191,33 @@
 					</select>
 					<div class="strategy-actions"><button class="btn secondary" type="button" onclick={() => submitStrategy('validate')} disabled={strategyBusy || !!activeJob || !strategySweepId}><Activity size={14}/>Validate</button><button class="btn primary" type="button" onclick={() => submitStrategy('run')} disabled={strategyBusy || !!activeJob || !strategySweepId}><Play size={14} fill="currentColor"/>Run replay</button></div>
 				</div>
-					{#if !activeJob && searchNeedle}<div class="dock-context">{filteredSweeps.length.toLocaleString()} matching specs{filteredSweeps.length > 100 ? ' · showing first 100' : ''}{selectedSweep ? ` · Selected: ${selectedSweep.name}` : ''}</div>{:else if !activeJob && selectedSweep}<div class="dock-context">{selectedSweep.name} · dataset view {selectedSweep.datasetViewId ?? 'not reported'} · runs use the spec’s configured dataset.</div>{/if}
-					{#if activeJob}<div class="dock-progress"><div class="dock-progress-head"><b>{activeJob.operation === 'run' || activeJob.operation === 'lua-run' ? 'Replay' : activeJob.operation === 'validate' || activeJob.operation === 'lua-validate' ? 'Validation' : 'Ranking'} {activeJob.status}</b><button class="btn danger" type="button" onclick={cancelStrategy} disabled={strategyBusy}>Cancel</button></div><ReplayJobProgress compact progress={activeJob.progress} jobStatus={activeJob.status} jobError={activeJob.error}/></div>{/if}
+				{#if !activeJob && searchNeedle}<div class="dock-context">{filteredSweeps.length.toLocaleString()} matching specs{filteredSweeps.length > 100 ? ' · showing first 100' : ''}{selectedSweep ? ` · Selected: ${selectedSweep.name}` : ''}</div>{:else if !activeJob && selectedSweep}<div class="dock-context">{selectedSweep.name} · dataset view {selectedSweep.datasetViewId ?? 'not reported'} · runs use the spec’s configured dataset.</div>{/if}
+				{#if activeJob}<div class="dock-progress"><div class="dock-progress-head"><b>{activeJob.operation === 'run' || activeJob.operation === 'lua-run' ? 'Replay' : activeJob.operation === 'validate' || activeJob.operation === 'lua-validate' ? 'Validation' : 'Ranking'} {activeJob.status}</b><button class="btn danger" type="button" onclick={cancelStrategy} disabled={strategyBusy}>Cancel</button></div><ReplayJobProgress compact progress={activeJob.progress} jobStatus={activeJob.status} jobError={activeJob.error}/></div>{/if}
 				{#if strategyError || strategyActionError}<small class="error dock-error">{strategyActionError || strategyError}</small>{/if}
-			{:else}
-				<div class="results-controls">
-					{#if selectedRun}
-						<select class="strategy-spec" bind:value={selectedRunJobId} aria-label="Completed strategy run">{#each completedRuns as run (run.id)}<option value={run.id}>{run.sweepId} · {new Date(run.updatedAt).toLocaleString()} · {run.id.slice(0, 8)}</option>{/each}</select>
-						<select class="metric-select" bind:value={strategyMetric} aria-label="Ranking metric">{#each rankMetrics as metric}<option value={metric}>{metric}</option>{/each}</select>
-						<button class="btn secondary" type="button" onclick={() => submitStrategy('rank')} disabled={strategyBusy || !!activeJob}><BarChart3 size={14}/>Rank selected run</button>
-					{:else}<div class="empty-panel">Run a replay to populate results and ranking controls.</div>{/if}
-					<button class="btn secondary" type="button" onclick={openAnalysis} disabled={!displayRun && !historyJobs.length}><BarChart3 size={14}/>Job history and analysis{#if historyJobs.length}<span class="count">{historyJobs.length}</span>{/if}</button>
-				</div>
-			{/if}
 		</div>
 	</section>
-</div>
+		</div>
+		<aside class="panel results-sidebar" aria-label="Results side menu">
+			<header class="results-sidebar-head">
+				<div><div class="kicker">BACKTEST OUTPUT</div><h2>Results</h2></div>
+				<button class="icon results-close" type="button" aria-label="Close results side menu" onclick={() => showResultsMenu = false}>×</button>
+			</header>
+			<div class="results-sidebar-body">
+				{#if selectedRun}
+					<label class="side-label" for="selected-run">Completed run</label>
+					<select id="selected-run" class="side-select" bind:value={selectedRunJobId} aria-label="Completed strategy run">{#each completedRuns as run (run.id)}<option value={run.id}>{run.sweepId} · {new Date(run.updatedAt).toLocaleString()} · {run.id.slice(0, 8)}</option>{/each}</select>
+					<label class="side-label" for="rank-metric">Ranking metric</label>
+					<select id="rank-metric" class="side-select" bind:value={strategyMetric} aria-label="Ranking metric">{#each rankMetrics as metric}<option value={metric}>{metric}</option>{/each}</select>
+					<button class="btn secondary side-action" type="button" onclick={() => submitStrategy('rank')} disabled={strategyBusy || !!activeJob}><BarChart3 size={14}/>Rank selected run</button>
+				{:else}
+					<div class="empty-panel">Completed runs for the selected strategy will appear here.</div>
+				{/if}
+				{#if strategyActionError}<small class="error">{strategyActionError}</small>{/if}
+				{#if activeJob}<div class="side-job"><span>{activeJob.operation === 'run' || activeJob.operation === 'lua-run' ? 'Replay' : activeJob.operation === 'validate' || activeJob.operation === 'lua-validate' ? 'Validation' : 'Ranking'}</span><b>{activeJob.status}</b></div>{/if}
+				<button class="btn secondary side-action" type="button" onclick={openAnalysis} disabled={!displayRun && !historyJobs.length}><BarChart3 size={14}/>Job history and analysis{#if historyJobs.length}<span class="count">{historyJobs.length}</span>{/if}</button>
+			</div>
+		</aside>
+		</div>
 		</div>
 	</main>
 	<dialog bind:this={providerDialog} class="modal-card provider-card" aria-labelledby="provider-title">
@@ -245,14 +250,17 @@
 .brand { display: flex; flex-direction: column; align-items: center; gap: 7px; color: #f0eee6; text-decoration: none; font: 700 9px Manrope, sans-serif; letter-spacing: .16em; }
 .brand-mark { width: 30px; height: 30px; display: grid; place-items: center; border-radius: 9px; background: #bb984f; color: #242920; font: 800 16px Manrope, sans-serif; }
 .rail-bottom { display: flex; flex-direction: column; align-items: center; gap: 12px; margin-top: auto; }
+.rail-results { display: none; width: 32px; height: 32px; place-items: center; border: 1px solid #55594f; border-radius: 8px; background: transparent; color: #d8d9ce; }
+.rail-results:hover, .rail-results[aria-expanded="true"] { border-color: #bb984f; color: #e4c986; }
 .avatar { width: 29px; height: 29px; display: grid; place-items: center; border-radius: 50%; background: #d7d1c1; color: #4c4d42; font: 700 10px Manrope, sans-serif; }
 .main { min-width: 0; height: 100%; flex: 1; display: flex; flex-direction: column; overflow: hidden; }
 .content { position: relative; width: 100%; max-width: none; height: 100%; min-height: 0; flex: 1; margin: 0; padding: 8px; overflow: hidden; }
 .grid { display: grid; }
+.workspace-layout { position: relative; width: 100%; height: 100%; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 286px; gap: 8px; overflow: hidden; }
 .workspace-grid { width: 100%; height: 100%; min-height: 0; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 4fr) minmax(132px, 1fr); gap: 8px; overflow: hidden; }
 .workspace-grid > .chart-panel { grid-row: 1; }
 .workspace-grid > .strategy-dock { grid-row: 2; }
-.workspace-grid.has-active-job { grid-template-rows: minmax(0, 4fr) minmax(180px, 1fr); }
+.workspace-layout.has-active-job .workspace-grid { grid-template-rows: minmax(0, 4fr) minmax(180px, 1fr); }
 .panel { min-height: 0; border: 1px solid #e8e5dc; border-radius: 13px; background: #fbfaf7; box-shadow: 0 2px 8px #403b2c08; }
 .chart-panel { display: flex; flex: 1; min-width: 0; height: 100%; min-height: 0; flex-direction: column; gap: 6px; overflow: hidden; padding: 12px 14px 10px; }
 .chart-head { min-height: 38px; flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
@@ -299,14 +307,23 @@
 .chart-foot { flex: 0 0 auto; display: flex; justify-content: space-between; gap: 8px; padding-top: 7px; border-top: 1px solid #eeece5; color: #979285; font-size: 9px; }
 .chart-foot > span:first-child { display: flex; align-items: center; gap: 6px; }
 .chart-foot a { color: #9a9588; text-decoration: none; }
+.results-sidebar { min-width: 0; display: flex; flex-direction: column; gap: 10px; overflow: hidden; padding: 13px; }
+.results-sidebar-head { min-height: 36px; flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 8px; border-bottom: 1px solid #eeece5; }
+.results-sidebar-head h2 { margin: 3px 0 0; color: #393a32; font: 700 15px Manrope, sans-serif; }
+.results-close { display: none; width: 28px; height: 28px; border-radius: 6px; color: #716e63; font-size: 18px; }
+.results-sidebar-body { min-height: 0; flex: 1 1 auto; display: flex; flex-direction: column; gap: 8px; overflow: hidden; }
+.side-label { color: #6e6b60; font-size: 10px; font-weight: 600; }
+.side-select { width: 100%; min-width: 0; height: 34px; padding: 0 9px; border: 1px solid #e8e4da; border-radius: 7px; background: #fff; color: #57564d; font-size: 10px; }
+.side-action { width: 100%; min-height: 34px; }
+.results-sidebar-body > .side-action:last-child { margin-top: auto; }
+.results-sidebar-body > .empty-panel { flex: 0 0 auto; }
+.side-job { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 9px 10px; border: 1px solid #ece9e0; border-radius: 8px; color: #827a66; font-size: 10px; text-transform: capitalize; }
+.side-job b { color: #55725e; }
 .setup { min-width: 0; }
 .strategy-dock { display: flex; flex-direction: column; gap: 4px; overflow: hidden; padding: 7px 12px; }
-.dock-header { min-height: 30px; flex: 0 0 auto; display: grid; grid-template-columns: minmax(120px, 1fr) auto minmax(120px, 1fr); align-items: center; gap: 10px; }
+.dock-header { min-height: 30px; flex: 0 0 auto; display: grid; grid-template-columns: minmax(120px, 1fr) minmax(120px, 1fr); align-items: center; gap: 10px; }
 .dock-title h2 { margin: 0; color: #393a32; font: 700 14px Manrope, sans-serif; }
 .dock-title .kicker { font-size: 8px; }
-.dock-tabs { display: flex; gap: 4px; padding: 3px; border: 1px solid #e8e5dc; border-radius: 8px; background: #f2f0e9; }
-.dock-tabs button { min-height: 26px; padding: 0 12px; border: 0; border-radius: 5px; background: transparent; color: #817c70; font-size: 11px; font-weight: 600; }
-.dock-tabs button.active { background: #fbfaf7; color: #343a30; box-shadow: 0 1px 3px #403b2c14; }
 .dock-editor { justify-self: end; min-height: 28px; padding: 0 8px; font-size: 10px; }
 .dock-body { min-height: 0; flex: 1 1 auto; display: flex; flex-direction: column; justify-content: center; gap: 4px; overflow: hidden; }
 .strategy-controls { min-height: 32px; display: grid; grid-template-columns: minmax(150px, .8fr) minmax(220px, 1.5fr) auto; align-items: center; gap: 8px; }
@@ -320,10 +337,6 @@
 .dock-progress-head .btn { min-height: 26px; }
 .dock-progress :global(*) { min-width: 0; }
 .dock-error { margin: 0; font-size: 10px; }
-.results-controls { min-height: 32px; display: flex; align-items: center; gap: 8px; }
-.results-controls .strategy-spec { flex: 1 1 300px; }
-.results-controls .metric-select { flex: 0 1 180px; }
-.results-controls .btn { min-height: 31px; padding: 0 9px; font-size: 10px; }
 .empty-panel { flex: 1; padding: 7px 10px; border: 1px dashed #ddd8ca; border-radius: 8px; color: #8e887b; font-size: 11px; line-height: 1.45; }
 .saved { position: absolute; z-index: 30; top: 52px; right: 12px; width: min(430px, calc(100% - 24px)); max-height: calc(100dvh - 72px); overflow: auto; margin: 0; padding: 14px 17px; border: 1px solid #e8e4da; border-radius: 12px; background: #fff; box-shadow: 0 12px 38px #24292026; }
 .saved-head, .saved-item { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
@@ -368,9 +381,13 @@
 @media (max-width: 920px) {
   .rail { width: 50px; flex-basis: 50px; }
   .workspace-grid { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 4fr) minmax(132px, 1fr); }
+  .workspace-layout { grid-template-columns: minmax(0, 1fr); }
+  .results-sidebar { position: absolute; z-index: 35; top: 0; right: 0; bottom: 0; width: min(320px, calc(100vw - 70px)); display: none; box-shadow: 0 12px 38px #24292026; }
+  .workspace-layout.show-results-menu .results-sidebar { display: flex; }
+  .rail-results, .results-close { display: grid; }
   .chart-head { align-items: flex-start; }
   .market-actions { max-width: 68%; }
-  .dock-header { grid-template-columns: minmax(100px, 1fr) auto minmax(90px, 1fr); }
+  .dock-header { grid-template-columns: minmax(100px, 1fr) auto; }
   .saved { right: 10px; }
 }
 @media (max-width: 640px) {
@@ -390,20 +407,16 @@
   .chart-meta { max-height: 42px; min-height: 0; padding: 5px 0; overflow: hidden; line-height: 1.35; }
   .chart-foot { flex-wrap: wrap; gap: 4px; padding-top: 6px; font-size: 9px; }
   .chart-foot a { display: none; }
-  .dock-header { grid-template-columns: minmax(0, 1fr) auto auto; gap: 5px; }
+  .dock-header { grid-template-columns: minmax(0, 1fr) auto; gap: 5px; }
   .dock-title .kicker { display: none; }
-  .dock-tabs { grid-column: 2; grid-row: 1; }
-  .dock-editor { grid-column: 3; grid-row: 1; width: 28px; min-width: 28px; justify-self: end; padding: 0; }
+  .dock-editor { grid-column: 2; grid-row: 1; width: 28px; min-width: 28px; justify-self: end; padding: 0; }
   .dock-editor span { display: none; }
   .strategy-controls { grid-template-columns: minmax(0, 1fr) auto; grid-template-rows: 29px 29px; gap: 4px; }
   .strategy-search { grid-column: 1; grid-row: 1; height: 29px; }
   .strategy-spec { grid-column: 1; grid-row: 2; height: 29px; }
   .strategy-actions { grid-column: 2; grid-row: 1 / span 2; flex-direction: column; }
   .strategy-actions .btn { min-height: 28px; }
-  .results-controls { flex-wrap: wrap; gap: 4px; }
-  .results-controls .strategy-spec { flex-basis: 100%; height: 28px; }
-  .results-controls .metric-select { flex: 1 1 100px; height: 28px; }
-  .results-controls .btn { min-height: 28px; }
+  .results-sidebar { width: min(320px, calc(100vw - 64px)); }
   .saved { top: 6px; right: 6px; width: calc(100% - 12px); max-height: calc(100dvh - 12px); }
   .modal-card { max-height: calc(100dvh - 12px); border-radius: 10px; }
   .modal-head { padding: 10px 12px; }
