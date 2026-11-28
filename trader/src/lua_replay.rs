@@ -13,6 +13,17 @@ use crate::strategy::LuaStrategyConfig;
 const MAX_SOURCE_BYTES: usize = 64 * 1024;
 const MAX_MEMORY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_INSTRUCTIONS: u64 = 1_000_000;
+const MAX_PARAMETER_NAME_BYTES: usize = 64;
+
+fn valid_parameter_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        && name.len() <= MAX_PARAMETER_NAME_BYTES
+}
 
 pub(crate) fn validate_source(config: &LuaStrategyConfig) -> anyhow::Result<()> {
     LuaReplayRuntime::initialize(config).map(|_| ())
@@ -172,6 +183,13 @@ impl LuaReplayRuntime {
             (1..=MAX_INSTRUCTIONS).contains(&config.instruction_limit),
             "Lua instruction limit must be between 1 and 1,000,000"
         );
+        anyhow::ensure!(
+            config
+                .parameters
+                .iter()
+                .all(|(name, value)| valid_parameter_name(name) && value.is_finite()),
+            "Lua parameter names must be identifiers up to 64 bytes and values must be finite"
+        );
         let lua = Lua::new();
         lua.set_memory_limit(config.memory_limit_bytes)?;
         {
@@ -271,6 +289,11 @@ impl LuaReplayRuntime {
         let ctx = lua.create_table()?;
         ctx.set("bar_index", index as u64)?;
         ctx.set("is_warmup", warmup)?;
+        let params = lua.create_table()?;
+        for (name, value) in &self.config.parameters {
+            params.set(name.as_str(), *value)?;
+        }
+        ctx.set("params", params)?;
         if warmup {
             let mt = lua.create_table()?;
             mt.set(

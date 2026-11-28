@@ -11,6 +11,7 @@ use chrono::{DateTime, NaiveTime, Utc};
 use chrono_tz::Tz;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::str::FromStr;
@@ -637,11 +638,13 @@ pub struct ExecutionStrategyConfig {
 
 /// Serializable source and bounded-runtime settings for offline Lua replay.
 /// The version is part of the strategy identity and rejects unknown contracts.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct LuaStrategyConfig {
     pub schema_version: u32,
     pub source: String,
+    #[serde(default)]
+    pub parameters: BTreeMap<String, f64>,
     pub memory_limit_bytes: usize,
     pub instruction_limit: u64,
 }
@@ -651,6 +654,7 @@ impl Default for LuaStrategyConfig {
         Self {
             schema_version: 1,
             source: String::new(),
+            parameters: BTreeMap::new(),
             memory_limit_bytes: 8 * 1024 * 1024,
             instruction_limit: 100_000,
         }

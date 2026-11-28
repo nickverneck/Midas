@@ -472,10 +472,10 @@ impl ReplaySweepSpec {
         let mut parameter_paths = BTreeSet::new();
         for parameter in &self.parameters {
             validate_parameter_path(&parameter.path)?;
-            if parameter.path == "lua.source"
+            if (parameter.path == "lua.source" || is_lua_parameter_path(&parameter.path))
                 && self.base_strategy.kind != crate::strategy::StrategyKind::Lua
             {
-                bail!("lua.source can only be swept when base_strategy.kind is Lua");
+                bail!("Lua parameters can only be swept when base_strategy.kind is Lua");
             }
             let base_value = if is_markov_parameter_path(&parameter.path) {
                 value_at_path(
@@ -1472,12 +1472,25 @@ const SWEEPABLE_PARAMETER_PATHS: &[&str] = &[
 ];
 
 fn validate_parameter_path(path: &str) -> Result<()> {
-    if !SWEEPABLE_PARAMETER_PATHS.contains(&path) {
+    if !SWEEPABLE_PARAMETER_PATHS.contains(&path) && !is_lua_parameter_path(path) {
         bail!(
             "unsupported sweep parameter path {path:?}; supported paths are strategy scalar fields"
         );
     }
     Ok(())
+}
+
+fn is_lua_parameter_path(path: &str) -> bool {
+    let Some(name) = path.strip_prefix("lua.parameters.") else {
+        return false;
+    };
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        && name.len() <= 64
 }
 
 fn is_markov_parameter_path(path: &str) -> bool {

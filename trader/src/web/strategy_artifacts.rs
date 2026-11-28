@@ -121,6 +121,23 @@ pub async fn replay_results(job: &ArtifactJob) -> AResult<Value> {
         .await
         .map_err(|_| err(500, "Replay output is unavailable."))?;
     let summary = json_artifact(&root, &root.join("sweep-summary.json"), MAX_JSON).await?;
+    let parameter_values_by_index =
+        match json_artifact(&root, &root.join("sweep-plan.json"), MAX_JSON).await {
+            Ok(plan) => plan
+                .get("children")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|child| {
+                    Some((
+                        child.get("run_index")?.as_u64()?,
+                        child.get("parameter_values")?.clone(),
+                    ))
+                })
+                .collect::<HashMap<_, _>>(),
+            Err(ArtifactError(404, _)) => HashMap::new(),
+            Err(error) => return Err(error),
+        };
     let source = summary
         .get("runs")
         .and_then(Value::as_array)
@@ -166,7 +183,11 @@ pub async fn replay_results(job: &ArtifactJob) -> AResult<Value> {
         ] {
             metrics.insert(to.into(), run.get(from).cloned().unwrap_or(Value::Null));
         }
-        runs.push(json!({"runId":run.get("run_id"),"metrics":metrics,"equity":points,"trades":trades,"result":result}));
+        let parameters = run
+            .get("run_index")
+            .and_then(Value::as_u64)
+            .and_then(|index| parameter_values_by_index.get(&index));
+        runs.push(json!({"runId":run.get("run_id"),"parameters":parameters,"metrics":metrics,"equity":points,"trades":trades,"result":result}));
     }
     let response = json!({"sweepId":job.sweep_id,"runs":runs});
     if serde_json::to_vec(&response)
@@ -262,23 +283,13 @@ pub fn heatmap(
     let children = plan
         .get("children")
         .and_then(Value::as_array)
-        .ok_or_else(|| {
-            err(
-                400,
-                "Native sweep plan or summary has an unsupported schema.",
-            )
-        })?;
+        .ok_or_else(|| err(400, "Sweep plan or summary has an unsupported schema."))?;
     let runs = summary
         .get("runs")
         .and_then(Value::as_array)
-        .ok_or_else(|| {
-            err(
-                400,
-                "Native sweep plan or summary has an unsupported schema.",
-            )
-        })?;
+        .ok_or_else(|| err(400, "Sweep plan or summary has an unsupported schema."))?;
     if children.len() > 10000 || runs.len() > 10000 {
-        return Err(err(400, "Native sweep plan or summary has excessive rows."));
+        return Err(err(400, "Sweep plan or summary has excessive rows."));
     }
     let scalar = |v: &Value| v.is_null() || v.is_string() || v.is_boolean() || v.as_f64().is_some();
     let mut axes: Vec<(String, Vec<Value>)> = Vec::new();
@@ -298,21 +309,29 @@ pub fn heatmap(
             }
         }
     }
+    if axes.is_empty() {
+        return Err(err(400, "The sweep plan has no parameter axes."));
+    }
     let xp = x
         .map(str::to_owned)
-        .or_else(|| axes.first().map(|a| a.0.clone()));
-    let yp = y.map(str::to_owned).or_else(|| {
-        axes.iter()
-            .find(|a| Some(&a.0) != xp.as_ref())
-            .map(|a| a.0.clone())
-    });
-    let (xp, yp) = match (xp, yp) {
-        (Some(x), Some(y))
-            if x != y && axes.iter().any(|a| a.0 == x) && axes.iter().any(|a| a.0 == y) =>
-        {
-            (x, y)
+        .or_else(|| axes.first().map(|a| a.0.clone()))
+        .ok_or_else(|| err(400, "The sweep plan has no parameter axes."))?;
+    if !axes.iter().any(|a| a.0 == xp) {
+        return Err(err(400, "Choose a sweep parameter for the X axis."));
+    }
+    let yp = if axes.len() == 1 {
+        if y.is_some() {
+            return Err(err(400, "A one-dimensional sweep has no Y axis."));
         }
-        _ => return Err(err(400, "Choose two distinct sweep parameters.")),
+        None
+    } else {
+        let selected = y
+            .map(str::to_owned)
+            .or_else(|| axes.iter().find(|a| a.0 != xp).map(|a| a.0.clone()));
+        match selected {
+            Some(y) if y != xp && axes.iter().any(|a| a.0 == y) => Some(y),
+            _ => return Err(err(400, "Choose two distinct sweep parameters.")),
+        }
     };
     let labels = [
         ("gross_pnl", "Gross P&L"),
@@ -341,22 +360,27 @@ pub fn heatmap(
                 .map(|(k, _)| *k)
         })
         .or_else(|| available.first().map(|(k, _)| *k))
-        .ok_or_else(|| err(400, "Sweep summary has no supported numeric metrics."))?;
+        .unwrap_or("net_pnl");
     let xs = &axes.iter().find(|a| a.0 == xp).unwrap().1;
-    let ys = &axes.iter().find(|a| a.0 == yp).unwrap().1;
+    let ys = yp
+        .as_ref()
+        .map(|yp| axes.iter().find(|a| a.0 == *yp).unwrap().1.clone())
+        .unwrap_or_else(|| vec![json!("Candidates")]);
     if xs.len().saturating_mul(ys.len()) > 10_000 {
         return Err(err(400, "Sweep heatmap has excessive cells."));
     }
     let mut cell_rows = Vec::new();
-    for yy in ys {
+    for yy in &ys {
         let mut cells = Vec::new();
         for xx in xs {
             let matches: Vec<_> = children
                 .iter()
                 .filter(|c| {
                     c.pointer(&format!("/parameter_values/{}", escape_pointer(&xp))) == Some(xx)
-                        && c.pointer(&format!("/parameter_values/{}", escape_pointer(&yp)))
-                            == Some(yy)
+                        && yp.as_ref().is_none_or(|yp| {
+                            c.pointer(&format!("/parameter_values/{}", escape_pointer(yp)))
+                                == Some(yy)
+                        })
                 })
                 .collect();
             let mut candidates = Vec::new();
@@ -391,7 +415,7 @@ pub fn heatmap(
         cell_rows.push(json!({"y":yy,"cells":cells}));
     }
     Ok(
-        json!({"sweepId":summary.get("sweep_id").or_else(||plan.pointer("/spec/sweep_id")),"axes":axes.iter().map(|(path,values)|json!({"path":path,"values":values})).collect::<Vec<_>>(),"selectedAxes":{"x":xp,"y":yp},"metrics":available.iter().map(|(key,label)|json!({"key":key,"label":label})).collect::<Vec<_>>(),"selectedMetric":mk,"cells":cell_rows,"counts":{"planned":children.len(),"completed":summary.get("completed_count").cloned().unwrap_or_else(||json!(runs.iter().filter(|r|r.get("status").and_then(Value::as_str)==Some("completed")).count())),"failed":summary.get("failed_count").cloned().unwrap_or_else(||json!(runs.iter().filter(|r|r.get("status").and_then(Value::as_str)==Some("failed")).count())),"skipped":summary.get("skipped_count").cloned().unwrap_or_else(||json!(runs.iter().filter(|r|r.get("skipped").and_then(Value::as_bool)==Some(true)).count()))}}),
+        json!({"sweepId":summary.get("sweep_id").or_else(||plan.pointer("/spec/sweep_id")),"axes":axes.iter().map(|(path,values)|json!({"path":path,"values":values})).collect::<Vec<_>>(),"selectedAxes":{"x":xp,"y":yp.unwrap_or_default()},"metrics":available.iter().map(|(key,label)|json!({"key":key,"label":label})).collect::<Vec<_>>(),"selectedMetric":mk,"cells":cell_rows,"counts":{"planned":children.len(),"completed":summary.get("completed_count").cloned().unwrap_or_else(||json!(runs.iter().filter(|r|r.get("status").and_then(Value::as_str)==Some("completed")).count())),"failed":summary.get("failed_count").cloned().unwrap_or_else(||json!(runs.iter().filter(|r|r.get("status").and_then(Value::as_str)==Some("failed")).count())),"skipped":summary.get("skipped_count").cloned().unwrap_or_else(||json!(runs.iter().filter(|r|r.get("skipped").and_then(Value::as_bool)==Some(true)).count()))}}),
     )
 }
 fn escape_pointer(s: &str) -> String {
@@ -462,7 +486,7 @@ pub(super) async fn heatmap_handler(
         Err(r) => return r,
     };
     let j = job.lock().await;
-    if j.operation != "run" {
+    if j.operation != "run" && j.operation != "lua-run" {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({"error":"Replay job not found."})),
@@ -1067,7 +1091,14 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn candidate_saves_are_private_and_never_replace_an_existing_file() {
-        let root = std::env::temp_dir().join(format!("midas-candidate-save-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        let root = std::env::temp_dir().join(format!(
+            "midas-candidate-save-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         fs::create_dir(&root).await.unwrap();
         let candidate = json!({"provenance":{"sweep_id":"sweep","run_id":"run"},"execution_config":{"order_qty":1}});
         let first = save_candidate(&root, &candidate).await.unwrap();
@@ -1075,10 +1106,22 @@ mod tests {
         let first_path = PathBuf::from(first["path"].as_str().unwrap());
         let second_path = PathBuf::from(second["path"].as_str().unwrap());
         assert_ne!(first_path, second_path);
-        assert_eq!(fs::read(&first_path).await.unwrap(), fs::read(&second_path).await.unwrap());
-        #[cfg(unix)] {
+        assert_eq!(
+            fs::read(&first_path).await.unwrap(),
+            fs::read(&second_path).await.unwrap()
+        );
+        #[cfg(unix)]
+        {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(fs::metadata(&first_path).await.unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                fs::metadata(&first_path)
+                    .await
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
         }
         fs::remove_dir_all(root).await.unwrap();
     }

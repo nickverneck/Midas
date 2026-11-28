@@ -27,7 +27,7 @@ const jobIds = /^[a-f0-9-]{36}$/;
 
 export type StrategyJob = {
 	id: string; operation: 'validate' | 'run' | 'rank' | 'lua-validate' | 'lua-run'; sweepId: string; status: 'queued' | 'running' | 'complete' | 'failed' | 'cancelled';
-	createdAt: string; updatedAt: string; progress?: unknown; result?: unknown; error?: string; metric?: string;
+	createdAt: string; updatedAt: string; progress?: unknown; result?: unknown; error?: string; metric?: string; sweepParameterCount?: number;
 };
 type InternalJob = StrategyJob & { specPath: string; outputDir: string; child?: ChildProcess; cancelled?: boolean; stdout: string; stderr: string };
 const jobs = new Map<string, InternalJob>();
@@ -197,10 +197,12 @@ async function execute(job: InternalJob, sourceSpec: Record<string, any>): Promi
 					const summary = JSON.parse(await readStrategyText(canonicalSummary, 16 * 1024 * 1024));
 					const failure = luaReplayFailureMessage(summary);
 					if (failure) throw new Error(failure);
-					const resultCandidate = resolve(job.outputDir, summary.runs[0].result_path);
-					const canonicalResult = await realpath(resultCandidate);
-					if (!contained(job.outputDir, canonicalResult) || !(await stat(canonicalResult)).isFile()) {
-						throw new Error('Lua replay result_path does not resolve to a result file inside the job output directory.');
+					for (const run of summary.runs.filter((candidate: any) => candidate.status === 'completed')) {
+						const resultCandidate = resolve(job.outputDir, run.result_path);
+						const canonicalResult = await realpath(resultCandidate);
+						if (!contained(job.outputDir, canonicalResult) || !(await stat(canonicalResult)).isFile()) {
+							throw new Error('Lua replay result_path does not resolve to a result file inside the job output directory.');
+						}
 					}
 				}
 				job.progress = await readProgress(job);
@@ -314,26 +316,30 @@ async function submitStrategyJobRequest(event: RequestEvent, luaOnly = false): P
 	if (!body || typeof body !== 'object' || Array.isArray(body)) throw new BridgeError(400, 'Request body must be a JSON object.');
 	const keys = Object.keys(body);
 	if (luaOnly && !['lua-validate', 'lua-run'].includes(body.operation)) throw new BridgeError(400, 'Lua prototype operation must be lua-validate or lua-run.');
-	if (luaOnly && keys.some(key => !['operation', 'sweepId', 'luaSource'].includes(key))) throw new BridgeError(400, 'Unsupported Lua prototype request field.');
+	if (luaOnly && keys.some(key => !['operation', 'sweepId', 'luaSource', 'luaParameters', 'luaSweepParameters'].includes(key))) throw new BridgeError(400, 'Unsupported Lua prototype request field.');
 	if (!luaOnly && keys.some(key => !['operation', 'sweepId', 'sourceJobId', 'metric'].includes(key))) throw new BridgeError(400, 'Unsupported strategy request field.');
 	if (luaOnly ? !['lua-validate', 'lua-run'].includes(body.operation) : !['validate', 'run', 'rank'].includes(body.operation)) throw new BridgeError(400, 'Unsupported strategy operation.');
 	const isLua = body.operation === 'lua-validate' || body.operation === 'lua-run';
+	if (body.luaSweepParameters !== undefined && body.operation !== 'lua-run') throw new BridgeError(400, 'Lua sweep parameters are only accepted for lua-run.');
 	if (isLua) {
 		const sourceError = validateLuaPrototypeSource(body.luaSource);
 		if (sourceError) throw new BridgeError(sourceError.includes('12 KiB') ? 413 : 400, sourceError);
 	} else if (body.luaSource !== undefined) throw new BridgeError(400, 'luaSource is only accepted for Lua prototype operations.');
 	let selected: { path: string; spec: Record<string, any> };
 	let outputDir: string;
+	let jobSweepParameterCount = 0;
 	if (body.operation === 'rank') {
 		if (typeof body.sourceJobId !== 'string' || !jobIds.test(body.sourceJobId)) throw new BridgeError(400, 'rank requires a completed sourceJobId.');
 		const source = jobs.get(body.sourceJobId);
 		if (!source || source.operation !== 'run' || source.status !== 'complete') throw new BridgeError(409, 'Ranking requires a completed replay job from this web UI.');
 		selected = await specById(body.sweepId);
 		if (selected.spec.sweep_id !== source.sweepId) throw new BridgeError(400, 'sourceJobId does not belong to this sweep.');
+		jobSweepParameterCount = selected.spec.parameters?.length ?? 0;
 		outputDir = source.outputDir;
 	} else {
 		selected = await specById(body.sweepId);
 		outputDir = '';
+		jobSweepParameterCount = selected.spec.parameters?.length ?? 0;
 	}
 	if (body.operation === 'rank' && !isStrategyRankMetric(body.metric)) throw new BridgeError(400, 'Unsupported ranking metric.');
 	if ([...jobs.values()].some(job => job.status === 'queued' || job.status === 'running')) throw new BridgeError(409, 'A strategy job is already active.');
@@ -345,7 +351,8 @@ async function submitStrategyJobRequest(event: RequestEvent, luaOnly = false): P
 		await mkdir(dir, { recursive: true });
 		if (body.operation !== 'rank') {
 			outputDir = resolve(dir, 'output');
-			const spec = isLua ? createLuaPrototypeSweep(selected.spec, outputDir, body.luaSource) : { ...selected.spec, output_dir: outputDir };
+			const spec: Record<string, any> = isLua ? createLuaPrototypeSweep(selected.spec, outputDir, body.luaSource, body.luaParameters, body.luaSweepParameters) : { ...selected.spec, output_dir: outputDir };
+			jobSweepParameterCount = spec.parameters?.length ?? 0;
 			await writeFile(resolve(dir, 'sweep.json'), JSON.stringify(spec, null, 2), { mode: 0o600 });
 		} else {
 			const summary = resolve(outputDir, 'sweep-summary.json');
@@ -355,7 +362,7 @@ async function submitStrategyJobRequest(event: RequestEvent, luaOnly = false): P
 		// removed after submission, and restart recovery only accepts job-local paths.
 		const specPath = resolve(dir, 'sweep.json');
 		if (body.operation === 'rank') await writeFile(specPath, JSON.stringify(selected.spec, null, 2), { mode: 0o600 });
-		const job: InternalJob = { id, operation: body.operation, sweepId: selected.spec.sweep_id, status: 'queued', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), specPath, outputDir, metric: body.operation === 'rank' ? body.metric : undefined, stdout: '', stderr: '' };
+		const job: InternalJob = { id, operation: body.operation, sweepId: selected.spec.sweep_id, status: 'queued', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), specPath, outputDir, metric: body.operation === 'rank' ? body.metric : undefined, sweepParameterCount: jobSweepParameterCount, stdout: '', stderr: '' };
 		jobs.set(id, job);
 		try {
 			await persist(job);

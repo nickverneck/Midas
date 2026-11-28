@@ -2,7 +2,7 @@
 	export let jobId: string;
 	type Point = { timestampNs: string; equity: number; cumulativeNetPnl: number };
 	type Summary = { initial_capital?: number; ending_equity?: number; return_on_initial_capital_pct?: number | null; closed_trade_count?: number; win_count?: number; loss_count?: number; win_rate_pct?: number | null; profit_factor?: number | null; max_drawdown_pct?: number | null };
-	type Run = { runId: string; metrics: { grossPnl: number; netPnl: number; fees: number; maxDrawdown: number; tradeCount: number }; equity: Point[]; trades: Record<string, string>[]; result?: { summary?: Summary; metadata?: { account_currency?: string } } };
+	type Run = { runId: string; parameters?: Record<string, unknown>; metrics: { grossPnl: number; netPnl: number; fees: number; maxDrawdown: number; tradeCount: number }; equity: Point[]; trades: Record<string, string>[]; result?: { summary?: Summary; metadata?: { account_currency?: string } } };
 	let data: { sweepId: string; runs: Run[] } | undefined;
 	let error = '';
 	let loading = false;
@@ -28,6 +28,7 @@
 		return `${value.toLocaleString(undefined, { maximumFractionDigits: 2 })}${currency ? ` ${currency}` : ''}`;
 	}
 	function number(value: number | null | undefined, suffix = '') { return typeof value === 'number' && Number.isFinite(value) ? `${value.toLocaleString(undefined, { maximumFractionDigits: 2 })}${suffix}` : '—'; }
+	function runLabel(item: Run) { const parameters = Object.entries(item.parameters ?? {}).map(([key, value]) => `${key.split('.').at(-1)}=${String(value)}`).join(', '); return parameters ? `${item.runId} · ${parameters}` : item.runId; }
 	async function load() {
 		if (!jobId) return;
 		const currentRequest = ++requestId;
@@ -55,7 +56,7 @@
 
 {#if loading}<p class="hint">Loading native replay artifacts…</p>{:else if error}<p class="error">{error}</p>{:else if run}
 	<section class="results" aria-label="Native replay results">
-		{#if data && data.runs.length > 1}<label>Replay run <select bind:value={activeRun}>{#each data.runs as item}<option value={item.runId}>{item.runId}</option>{/each}</select></label>{/if}
+		{#if data && data.runs.length > 1}<label>Replay run <select bind:value={activeRun}>{#each data.runs as item}<option value={item.runId}>{runLabel(item)}</option>{/each}</select></label>{/if}
 		<div class="metrics"><div><small>Net P&amp;L</small><b>{money(run.metrics.netPnl)}</b></div><div><small>Gross P&amp;L</small><b>{money(run.metrics.grossPnl)}</b></div><div><small>Fees</small><b>{money(run.metrics.fees)}</b></div><div><small>Return</small><b>{number(run.result?.summary?.return_on_initial_capital_pct, '%')}</b></div><div><small>Starting capital</small><b>{money(run.result?.summary?.initial_capital)}</b></div><div><small>Ending equity</small><b>{money(run.result?.summary?.ending_equity)}</b></div><div><small>Max drawdown</small><b>{money(run.metrics.maxDrawdown)}</b></div><div><small>Max drawdown %</small><b>{number(run.result?.summary?.max_drawdown_pct, '%')}</b></div><div><small>Trades</small><b>{number(run.metrics.tradeCount)}</b></div><div><small>Closed trades</small><b>{number(run.result?.summary?.closed_trade_count)}</b></div><div><small>Win rate</small><b>{number(run.result?.summary?.win_rate_pct, '%')}</b></div><div><small>Profit factor</small><b>{number(run.result?.summary?.profit_factor)}</b></div><div><small>Wins / losses</small><b>{number(run.result?.summary?.win_count)} / {number(run.result?.summary?.loss_count)}</b></div></div>
 		<div class="chart"><h4>Equity · native equity.csv</h4>{#if points.length}<svg viewBox="0 0 1000 210" role="img" aria-label="Replay equity curve"><path d={line} /></svg><div class="ends"><span>{new Date(Number(points[0].timestampNs) / 1e6).toLocaleString()}</span><span>{new Date(Number(points.at(-1)?.timestampNs ?? 0) / 1e6).toLocaleString()}</span></div>{:else}<p class="hint">No equity.csv points were emitted for this run.</p>{/if}</div>
 		<div class="chart drawdown"><h4>Drawdown · calculated from native equity points</h4>{#if points.length}<svg viewBox="0 0 1000 210" role="img" aria-label="Replay drawdown curve"><path d={ddLine} /></svg><small>Worst observed: {drawdowns.reduce((a, b) => Math.min(a, b), 0).toFixed(3)}%</small>{:else}<p class="hint">No equity points available.</p>{/if}</div>

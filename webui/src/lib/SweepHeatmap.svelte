@@ -19,7 +19,7 @@
 			const value = await response.json();
 			if (!response.ok) throw new Error(value.error ?? `Heatmap request failed (${response.status}).`);
 			if (version === requestVersion) { model = value; selected = undefined; }
-		} catch (cause) { if (version === requestVersion) error = cause instanceof Error ? cause.message : 'Unable to load the native sweep heatmap.'; }
+		} catch (cause) { if (version === requestVersion) error = cause instanceof Error ? cause.message : 'Unable to load the strategy sweep heatmap.'; }
 		finally { if (version === requestVersion) loading = false; }
 	}
 
@@ -28,10 +28,10 @@
 		if (!model) return;
 		const x = which === 'x' ? value : model.selectedAxes.x;
 		const y = which === 'y' ? value : model.selectedAxes.y;
-		if (x === y) { error = 'Choose two distinct parameter axes.'; return; }
-		void load(x, y, model.selectedMetric);
+		if (y && x === y) { error = 'Choose two distinct parameter axes.'; return; }
+		void load(x, y || undefined, model.selectedMetric);
 	}
-	function changeMetric(value: string) { if (model) void load(model.selectedAxes.x, model.selectedAxes.y, value); }
+	function changeMetric(value: string) { if (model) void load(model.selectedAxes.x, model.selectedAxes.y || undefined, value); }
 	function showValue(value: unknown) { return value === null ? 'null' : String(value); }
 	function format(value: number | null) { return value === null ? '—' : new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 }).format(value); }
 	function cellState(cell: Cell) {
@@ -61,23 +61,23 @@
 	function choose(cell: Cell) { if (cell.planned) selected = cell; }
 </script>
 
-<section class="heatmap" aria-label="Native sweep heatmap">
-	<header><div><h2>Sweep heatmap</h2><p>Native candidates from the completed sweep plan and observed summary.</p></div>{#if model}<span>{model.counts.completed} completed · {model.counts.failed} failed · {model.counts.skipped} skipped of {model.counts.planned}</span>{/if}</header>
+<section class="heatmap" aria-label="Strategy sweep heatmap">
+	<header><div><h2>Sweep heatmap</h2><p>Candidates from the completed sweep plan and observed summary.</p></div>{#if model}<span>{model.counts.completed} completed · {model.counts.failed} failed · {model.counts.skipped} skipped of {model.counts.planned}</span>{/if}</header>
 	{#if error}<p class="error" role="alert">{error}</p>{/if}
-	{#if loading && !model}<p>Loading native sweep artifacts…</p>{:else if model}
+	{#if loading && !model}<p>Loading sweep artifacts…</p>{:else if model}
 		<div class="controls">
 			<label>X axis <select value={model.selectedAxes.x} on:change={(event) => changeAxis('x', event.currentTarget.value)}>{#each model.axes as axis}<option value={axis.path}>{axis.path}</option>{/each}</select></label>
-			<label>Y axis <select value={model.selectedAxes.y} on:change={(event) => changeAxis('y', event.currentTarget.value)}>{#each model.axes as axis}<option value={axis.path} disabled={axis.path === model.selectedAxes.x}>{axis.path}</option>{/each}</select></label>
+			{#if model.axes.length > 1}<label>Y axis <select value={model.selectedAxes.y} on:change={(event) => changeAxis('y', event.currentTarget.value)}>{#each model.axes as axis}<option value={axis.path} disabled={axis.path === model.selectedAxes.x}>{axis.path}</option>{/each}</select></label>{/if}
 			<label>Metric <select value={model.selectedMetric} on:change={(event) => changeMetric(event.currentTarget.value)}>{#each model.metrics as metric}<option value={metric.key}>{metric.label}</option>{/each}</select></label>
 		</div>
 		<div class="legend"><span class="swatch done"></span> completed metric <span class="swatch fail"></span> failed <span class="swatch missing"></span> missing result <span class="swatch skip"></span> skipped <span class="swatch none"></span> not planned</div>
-		<div class="grid-scroll"><table><thead><tr><th>{model.selectedAxes.y} ↓ / {model.selectedAxes.x} →</th>{#each model.cells[0]?.cells ?? [] as cell}<th>{showValue(cell.x)}</th>{/each}</tr></thead><tbody>{#each model.cells as row}<tr><th>{showValue(row.y)}</th>{#each row.cells as cell}<td><button class={cellState(cell)} style={color(cell)} disabled={!cell.planned} title={cell.planned ? `${cell.candidates.length} planned candidate(s); click for exact candidate IDs and parameter values` : 'No candidate in this coordinate'} on:click={() => choose(cell)}>{cellValue(cell)}</button></td>{/each}</tr>{/each}</tbody></table></div>
+		<div class="grid-scroll"><table><thead><tr><th>{model.axes.length > 1 ? `${model.selectedAxes.y} ↓ / ` : ''}{model.selectedAxes.x} →</th>{#each model.cells[0]?.cells ?? [] as cell}<th>{showValue(cell.x)}</th>{/each}</tr></thead><tbody>{#each model.cells as row}<tr><th>{showValue(row.y)}</th>{#each row.cells as cell}<td><button class={cellState(cell)} style={color(cell)} disabled={!cell.planned} title={cell.planned ? `${cell.candidates.length} planned candidate(s); click for exact candidate IDs and parameter values` : 'No candidate in this coordinate'} on:click={() => choose(cell)}>{cellValue(cell)}</button></td>{/each}</tr>{/each}</tbody></table></div>
 		{#if selected}
-			<aside><button class="close" on:click={() => selected = undefined} aria-label="Close candidate details">×</button><h3>{model.selectedAxes.x} = {showValue(selected.x)} · {model.selectedAxes.y} = {showValue(selected.y)}</h3>
+			<aside><button class="close" on:click={() => selected = undefined} aria-label="Close candidate details">×</button><h3>{model.selectedAxes.x} = {showValue(selected.x)}{model.axes.length > 1 ? ` · ${model.selectedAxes.y} = ${showValue(selected.y)}` : ''}</h3>
 				{#each selected.candidates as candidate}<article><strong>{candidate.candidateId}</strong><span class="status {candidate.status}">{candidate.status}</span><p>{model.metrics.find(metric => metric.key === model?.selectedMetric)?.label}: {candidate.value === null ? 'unavailable' : format(candidate.value)}</p>{#if candidate.error}<p class="error">{candidate.error}</p>{/if}<details><summary>Exact parameters</summary><pre>{JSON.stringify(candidate.parameters, null, 2)}</pre></details></article>{/each}
 			</aside>
 		{/if}
-	{:else}<p>Heatmap needs at least two parameter axes in the native sweep plan.</p>{/if}
+	{:else}<p>The sweep plan contains no parameter axes.</p>{/if}
 </section>
 
 <style>

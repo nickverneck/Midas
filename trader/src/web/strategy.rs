@@ -14,7 +14,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::{Component, Path as FsPath, PathBuf},
     process::Stdio,
     sync::{
@@ -76,6 +76,8 @@ pub(super) struct Job {
     pub(super) error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) metric: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(super) sweep_parameter_count: usize,
     #[serde(skip)]
     pub(super) spec_path: PathBuf,
     #[serde(skip)]
@@ -86,6 +88,10 @@ pub(super) struct Job {
     pub(super) cancel_notify: Arc<Notify>,
     #[serde(skip)]
     source_job_id: Option<String>,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 #[derive(Serialize, Deserialize)]
@@ -158,9 +164,20 @@ struct SubmitBody {
     sweep_id: String,
     #[serde(rename = "luaSource")]
     lua_source: Option<String>,
+    #[serde(rename = "luaParameters")]
+    lua_parameters: Option<BTreeMap<String, f64>>,
+    #[serde(rename = "luaSweepParameters")]
+    lua_sweep_parameters: Option<Vec<LuaSweepParameter>>,
     #[serde(rename = "sourceJobId")]
     source_job_id: Option<String>,
     pub(super) metric: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LuaSweepParameter {
+    name: String,
+    values: Vec<f64>,
 }
 
 /// Return a router mounted at the same paths as the SvelteKit strategy API.
@@ -539,13 +556,20 @@ async fn submit_inner(
             "Unsupported strategy operation."
         }));
     }
-    if !lua_only && body.lua_source.is_some() {
+    if !lua_only
+        && (body.lua_source.is_some()
+            || body.lua_parameters.is_some()
+            || body.lua_sweep_parameters.is_some())
+    {
         return Err(bad(
-            "luaSource is only accepted for Lua prototype operations.",
+            "Lua source and parameters are only accepted for Lua prototype operations.",
         ));
     }
     if lua_only && (body.source_job_id.is_some() || body.metric.is_some()) {
         return Err(bad("Unsupported Lua prototype request field."));
+    }
+    if body.lua_sweep_parameters.is_some() && body.operation != "lua-run" {
+        return Err(bad("Lua sweep parameters are only accepted for lua-run."));
     }
     if let Some(source) = &body.lua_source {
         if source.trim().is_empty() {
@@ -638,8 +662,14 @@ async fn submit_inner(
             .await
             .map_err(|_| internal())?;
     }
-    if let Some(source) = body.lua_source {
-        if let Err(message) = configure_lua_spec(&mut spec, &output_dir, &source) {
+    if let Some(source) = body.lua_source.as_deref() {
+        if let Err(message) = configure_lua_spec_with_parameters(
+            &mut spec,
+            &output_dir,
+            source,
+            body.lua_parameters.as_ref(),
+            body.lua_sweep_parameters.as_deref(),
+        ) {
             return Err(bad(message));
         }
     } else if body.operation != "rank" {
@@ -668,6 +698,10 @@ async fn submit_inner(
         result: None,
         error: None,
         metric: body.metric.clone(),
+        sweep_parameter_count: spec
+            .get("parameters")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len),
         spec_path,
         output_dir,
         cancelled: Arc::new(AtomicBool::new(false)),
@@ -894,11 +928,17 @@ fn configure_lua_spec(
     output_dir: &FsPath,
     source: &str,
 ) -> Result<(), &'static str> {
-    if spec
-        .pointer("/base_strategy/kind")
-        .and_then(Value::as_str)
-        != Some("Native")
-    {
+    configure_lua_spec_with_parameters(spec, output_dir, source, None, None)
+}
+
+fn configure_lua_spec_with_parameters(
+    spec: &mut Value,
+    output_dir: &FsPath,
+    source: &str,
+    lua_parameters: Option<&BTreeMap<String, f64>>,
+    lua_sweep_parameters: Option<&[LuaSweepParameter]>,
+) -> Result<(), &'static str> {
+    if spec.pointer("/base_strategy/kind").and_then(Value::as_str) != Some("Native") {
         return Err("Lua replay requires a Native replay preset.");
     }
     if !spec
@@ -919,10 +959,68 @@ fn configure_lua_spec(
     spec["name"] = json!(format!("{name} — Lua prototype"));
     spec["output_dir"] = json!(output_dir);
     spec["execution_mode"] = json!("isolated_services");
-    spec["parameters"] = json!([]);
+    let lua_parameters = lua_parameters.cloned().unwrap_or_default();
+    if lua_parameters.len() > 8
+        || lua_parameters
+            .iter()
+            .any(|(name, value)| !valid_lua_parameter_name(name) || !value.is_finite())
+    {
+        return Err(
+            "Lua parameter names must be valid identifiers and values must be finite; at most 8 are allowed.",
+        );
+    }
+    let mut dimensions = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut combinations = 1usize;
+    for parameter in lua_sweep_parameters.unwrap_or_default() {
+        if !seen.insert(parameter.name.as_str())
+            || !valid_lua_parameter_name(&parameter.name)
+            || !lua_parameters.contains_key(&parameter.name)
+            || parameter.values.is_empty()
+            || parameter.values.len() > 16
+            || parameter.values.iter().any(|value| !value.is_finite())
+        {
+            return Err(
+                "Lua sweep parameters must name configured Lua inputs and contain 1 to 16 finite values each.",
+            );
+        }
+        if parameter
+            .values
+            .iter()
+            .enumerate()
+            .any(|(index, value)| parameter.values[..index].contains(value))
+        {
+            return Err("Lua sweep parameter values must be unique.");
+        }
+        combinations = combinations
+            .checked_mul(parameter.values.len())
+            .ok_or("Lua sweep combination count overflow.")?;
+        if combinations > 32 {
+            return Err("Lua sweeps are limited to 32 combinations.");
+        }
+        dimensions.push(
+            json!({"path":format!("lua.parameters.{}",parameter.name),"values":parameter.values}),
+        );
+    }
+    if !dimensions.is_empty()
+        && !dimensions.iter().any(|dimension| {
+            dimension["values"]
+                .as_array()
+                .is_some_and(|values| values.len() > 1)
+        })
+    {
+        return Err("Add at least one Lua sweep input with multiple values.");
+    }
+    spec["parameters"] = Value::Array(dimensions);
     spec["constraints"] = json!([]);
-    spec["max_runs"] = json!(1);
+    spec["max_runs"] = json!(combinations);
     spec["parallelism"] = json!(1);
+    let guardrail_limit = spec
+        .pointer("/guardrails/max_combinations")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .max(combinations as u64);
+    spec["guardrails"]["max_combinations"] = json!(guardrail_limit);
     let formats = spec
         .get("output_formats")
         .and_then(Value::as_array)
@@ -946,10 +1044,21 @@ fn configure_lua_spec(
         .unwrap_or_default();
     lua.insert("schema_version".into(), json!(1));
     lua.insert("source".into(), json!(source));
+    lua.insert("parameters".into(), json!(lua_parameters));
     lua.insert("memory_limit_bytes".into(), json!(8 * 1024 * 1024));
     lua.insert("instruction_limit".into(), json!(100_000));
     base.insert("lua".into(), Value::Object(lua));
     Ok(())
+}
+
+fn valid_lua_parameter_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        && name.len() <= 64
 }
 
 fn inherit_lua_protection_parameters(spec: &mut Value) -> Result<(), &'static str> {
@@ -1011,7 +1120,9 @@ fn inherit_lua_protection_parameters(spec: &mut Value) -> Result<(), &'static st
         let Some(path) = parameter.get("path").and_then(Value::as_str) else {
             continue;
         };
-        let Some((_, pointer)) = PROTECTION_PATHS.iter().find(|(allowed, _)| *allowed == path)
+        let Some((_, pointer)) = PROTECTION_PATHS
+            .iter()
+            .find(|(allowed, _)| *allowed == path)
         else {
             continue;
         };
@@ -1097,62 +1208,58 @@ async fn validate_lua_summary(output_dir: &FsPath) -> Result<(), String> {
         .get("runs")
         .and_then(Value::as_array)
         .ok_or("Lua replay exited successfully but did not produce a valid sweep summary.")?;
-    if runs.len() != 1 {
-        return Err(format!(
-            "Lua prototype expected one replay run, but the summary contains {}.",
-            runs.len()
-        ));
-    }
-    let run = &runs[0];
-    if run.get("status").and_then(Value::as_str) != Some("completed") {
-        let id = run
-            .get("run_id")
-            .and_then(Value::as_str)
-            .unwrap_or("(unknown)");
-        let status = run
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
-        let detail = run
-            .get("error")
-            .and_then(Value::as_str)
-            .filter(|e| !e.trim().is_empty())
-            .map(|e| format!(": {}", e.trim()))
-            .unwrap_or_default();
+    let expected_runs = summary
+        .get("run_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    if expected_runs == 0 || expected_runs > 32 || runs.len() != expected_runs {
         return Err(
-            format!("Lua replay run {id} finished with status {status}{detail}")
-                .chars()
-                .take(2000)
-                .collect(),
+            "Lua replay summary has inconsistent run counts; expected 1 to 32 planned runs.".into(),
         );
     }
-    if summary.get("run_count").and_then(Value::as_u64) != Some(1)
-        || summary.get("completed_count").and_then(Value::as_u64) != Some(1)
-        || summary.get("failed_count").and_then(Value::as_u64) != Some(0)
-        || summary.get("skipped_count").and_then(Value::as_u64) != Some(0)
-    {
-        return Err("Lua replay summary has inconsistent run counts; expected one completed, unfailed, unskipped run.".into());
+    let mut completed = 0u64;
+    let mut failed = 0u64;
+    let mut skipped = 0u64;
+    for run in runs {
+        match run.get("status").and_then(Value::as_str) {
+            Some("completed") => completed += 1,
+            Some("failed") => failed += 1,
+            Some("skipped") => skipped += 1,
+            _ => return Err("Lua replay summary contains an unsupported candidate status.".into()),
+        }
     }
-    let result = run
-        .get("result_path")
-        .and_then(Value::as_str)
-        .filter(|v| !v.trim().is_empty())
-        .ok_or("Lua replay completed without a result_path artifact.")?;
-    let path = if PathBuf::from(result).is_absolute() {
-        PathBuf::from(result)
-    } else {
-        output_dir.join(result)
-    };
-    let resolved = fs::canonicalize(path)
-        .await
-        .map_err(|_| "Lua replay result_path does not resolve to an output file.".to_string())?;
-    if !under(output_dir, &resolved)
-        || !fs::metadata(&resolved)
-            .await
-            .map(|m| m.is_file())
-            .unwrap_or(false)
+    if summary.get("completed_count").and_then(Value::as_u64) != Some(completed)
+        || summary.get("failed_count").and_then(Value::as_u64) != Some(failed)
+        || summary.get("skipped_count").and_then(Value::as_u64) != Some(skipped)
+        || completed + failed + skipped != expected_runs as u64
     {
-        return Err("Lua replay result_path escaped the output directory.".into());
+        return Err("Lua replay summary has inconsistent candidate counts.".into());
+    }
+    for run in runs {
+        if run.get("status").and_then(Value::as_str) != Some("completed") {
+            continue;
+        }
+        let result = run
+            .get("result_path")
+            .and_then(Value::as_str)
+            .filter(|v| !v.trim().is_empty())
+            .ok_or("Lua replay completed without a result_path artifact.")?;
+        let path = if PathBuf::from(result).is_absolute() {
+            PathBuf::from(result)
+        } else {
+            output_dir.join(result)
+        };
+        let resolved = fs::canonicalize(path).await.map_err(|_| {
+            "Lua replay result_path does not resolve to an output file.".to_string()
+        })?;
+        if !under(output_dir, &resolved)
+            || !fs::metadata(&resolved)
+                .await
+                .map(|m| m.is_file())
+                .unwrap_or(false)
+        {
+            return Err("Lua replay result_path escaped the output directory.".into());
+        }
     }
     Ok(())
 }
@@ -1333,9 +1440,18 @@ mod tests {
 
         configure_lua_spec(&mut spec, FsPath::new("/tmp/out"), "return 'hold'").unwrap();
 
-        assert_eq!(spec["base_strategy"]["native_ema"]["take_profit_ticks"], json!(20));
-        assert_eq!(spec["base_strategy"]["native_ema"]["stop_loss_ticks"], json!(10));
-        assert_eq!(spec["base_strategy"]["native_ema"]["fast_length"], json!(10));
+        assert_eq!(
+            spec["base_strategy"]["native_ema"]["take_profit_ticks"],
+            json!(20)
+        );
+        assert_eq!(
+            spec["base_strategy"]["native_ema"]["stop_loss_ticks"],
+            json!(10)
+        );
+        assert_eq!(
+            spec["base_strategy"]["native_ema"]["fast_length"],
+            json!(10)
+        );
         assert_eq!(spec["parameters"], json!([]));
     }
     #[tokio::test]
