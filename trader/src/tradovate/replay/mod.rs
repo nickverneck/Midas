@@ -16,6 +16,8 @@ mod load;
 #[cfg(feature = "replay")]
 mod prepared_sweep;
 #[cfg(feature = "replay")]
+pub(crate) mod regime_context;
+#[cfg(feature = "replay")]
 mod result_parquet;
 #[cfg(feature = "replay")]
 mod results;

@@ -884,6 +884,9 @@ fn phase_spec_mismatches(
     if phase.margin != base.margin {
         mismatches.push("phase margin configuration does not match source sweep".to_string());
     }
+    if phase.replay_regime_gate != base.replay_regime_gate {
+        mismatches.push("phase replay regime gate does not match source sweep".to_string());
+    }
     mismatches
 }
 
@@ -1015,6 +1018,21 @@ fn result_metadata_mismatches(
     if metadata.strategy != child.resolved_strategy {
         mismatches.push("result resolved strategy does not match phase plan".to_string());
     }
+    mismatches.extend(result_regime_gate_mismatches(result.sweep.as_ref(), child));
+    mismatches
+}
+
+fn result_regime_gate_mismatches(
+    sweep_metadata: Option<&Value>,
+    child: &ReplaySweepChildSpec,
+) -> Vec<String> {
+    let mut mismatches = Vec::new();
+    check_value(
+        &sweep_metadata.cloned().unwrap_or(Value::Null),
+        "replay_regime_gate",
+        &child.replay_regime_gate,
+        &mut mismatches,
+    );
     mismatches
 }
 
@@ -1367,6 +1385,18 @@ mod tests {
         spec
     }
 
+    fn fixture_window(spec: &ReplaySweepSpec) -> ReplayWalkForwardWindow {
+        ReplayWalkForwardWindow {
+            phase: ReplayWalkForwardPhase::Train,
+            evaluation_start: spec.base_dataset_view.evaluation_start,
+            evaluation_end: spec.base_dataset_view.evaluation_end,
+            warmup_start: spec.base_dataset_view.evaluation_start,
+            sweep_id: spec.sweep_id.clone(),
+            view_id: spec.base_dataset_view.id.clone(),
+            spec_path: PathBuf::new(),
+        }
+    }
+
     fn candidate(
         index: usize,
         train: Option<f64>,
@@ -1419,6 +1449,43 @@ mod tests {
             CandidateKey::new(&values, &empty).expect("key"),
             CandidateKey::new(&values, &overrides).expect("key")
         );
+    }
+
+    #[test]
+    fn phase_spec_rejects_changed_fixed_replay_regime_gate() {
+        let base = fixture_spec();
+        let mut phase = base.clone();
+        phase.replay_regime_gate = super::super::regime_context::ReplayRegimeSweepConfig {
+            enabled: true,
+            mode: super::super::regime_context::RegimeMode::Permission,
+            gate: super::super::regime_context::RegimeGate::Adx14Level { minimum: 20.0 },
+        };
+
+        let mismatches = phase_spec_mismatches(&base, &phase, &fixture_window(&base));
+
+        assert!(mismatches.iter().any(|mismatch| {
+            mismatch == "phase replay regime gate does not match source sweep"
+        }));
+    }
+
+    #[test]
+    fn result_metadata_rejects_mismatching_replay_regime_gate() {
+        let phase = fixture_spec();
+        let child = phase.plan().expect("fixture plan").children.remove(0);
+        let persisted_gate =
+            serde_json::to_value(super::super::regime_context::ReplayRegimeSweepConfig {
+                enabled: true,
+                mode: super::super::regime_context::RegimeMode::Permission,
+                gate: super::super::regime_context::RegimeGate::Adx14Level { minimum: 20.0 },
+            })
+            .expect("serialize persisted gate");
+        let sweep_metadata = serde_json::json!({ "replay_regime_gate": persisted_gate });
+
+        let mismatches = result_regime_gate_mismatches(Some(&sweep_metadata), &child);
+
+        assert!(mismatches.iter().any(|mismatch| {
+            mismatch == "sweep metadata field replay_regime_gate does not match phase plan"
+        }));
     }
 
     #[test]

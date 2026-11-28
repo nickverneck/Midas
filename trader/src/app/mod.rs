@@ -7,7 +7,7 @@ use crate::broker::{
     ContractSuggestion, EngineHistorySnapshot, InstrumentSessionWindow, LatencySnapshot,
     MarketSnapshot, NinjaTraderReplaySpeed, ReplayExecutionLedgerSummary, ReplayLatencyModel,
     ReplaySpeed, ServiceCommand, ServiceCommandSender, ServiceEvent, SessionKind, TradeMarker,
-    TradeMarkerSide, compiled_brokers, default_broker, transform_bars_for_candle_mode,
+    TradeMarkerSide, compiled_brokers, default_broker,
 };
 #[cfg(feature = "replay")]
 use crate::broker::{ReplayDownloadCacheTarget, ReplayDownloadOperationId, ReplayDownloadPhase};
@@ -18,9 +18,6 @@ use crate::replay_cache::{
     ReplayCacheLibrary, ReplayCacheSourceKind, ReplayDatasetSessionPreset,
     ResolvedReplayDatasetView,
 };
-use crate::strategies::ema_cross::ema_series;
-use crate::strategies::hma_angle::zero_lag_hma_series;
-use crate::strategies::hma_cross::hma_series;
 use crate::strategy::{
     LuaSourceMode, NativeExecutionPath, NativeReversalMode, NativeSignalTiming, NativeStrategyKind,
     StrategyKind, StrategyState,
@@ -208,7 +205,9 @@ enum Focus {
     EmaSlowLength,
     EmaInverted,
     EmaDirectionGateEnabled,
+    EmaDirectionGateInverted,
     EmaDirectionGateFlatOnly,
+    EmaDirectionGateExitBlockedCross,
     EmaDirectionGateFastLength,
     EmaDirectionGateSlowLength,
     EmaTakeProfitTicks,
@@ -1224,6 +1223,8 @@ include!("input.rs");
 include!("session_stats.rs");
 mod engine_observation;
 pub(crate) use engine_observation::{EngineConnectionState, EngineKey, EngineSummary};
+mod dashboard_visual;
+use dashboard_visual::DashboardVisualOverlay;
 mod render;
 mod state;
 mod views;

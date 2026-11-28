@@ -72,31 +72,33 @@ impl App {
                 ),
                 self.focus == Focus::DailyWindowEnabled,
             ));
-            lines.push(styled_line(
-                format!("Window Timezone: {}", self.strategy.daily_window.timezone),
-                self.focus == Focus::DailyWindowTimezone,
-            ));
-            lines.push(styled_line(
-                format!(
-                    "Window Start (HH:MM): {}",
-                    self.strategy.daily_window.start_local
-                ),
-                self.focus == Focus::DailyWindowStart,
-            ));
-            lines.push(styled_line(
-                format!(
-                    "Window End (HH:MM): {}",
-                    self.strategy.daily_window.end_local
-                ),
-                self.focus == Focus::DailyWindowEnd,
-            ));
-            lines.push(styled_line(
-                format!(
-                    "Flatten At Session End: {}",
-                    bool_label(self.strategy.daily_window.flatten_at_session_end)
-                ),
-                self.focus == Focus::FlattenAtSessionEnd,
-            ));
+            if self.strategy.daily_window.enabled {
+                lines.push(styled_line(
+                    format!("Window Timezone: {}", self.strategy.daily_window.timezone),
+                    self.focus == Focus::DailyWindowTimezone,
+                ));
+                lines.push(styled_line(
+                    format!(
+                        "Window Start (HH:MM): {}",
+                        self.strategy.daily_window.start_local
+                    ),
+                    self.focus == Focus::DailyWindowStart,
+                ));
+                lines.push(styled_line(
+                    format!(
+                        "Window End (HH:MM): {}",
+                        self.strategy.daily_window.end_local
+                    ),
+                    self.focus == Focus::DailyWindowEnd,
+                ));
+                lines.push(styled_line(
+                    format!(
+                        "Flatten At Session End: {}",
+                        bool_label(self.strategy.daily_window.flatten_at_session_end)
+                    ),
+                    self.focus == Focus::FlattenAtSessionEnd,
+                ));
+            }
 
             let show_protection_controls = self.native_protection_controls_visible();
             match self.strategy.native_strategy {
@@ -346,11 +348,22 @@ impl App {
                         ));
                         if gate.enabled {
                             lines.push(styled_line(
+                                format!("Invert EMA Gate: {}", bool_label(gate.inverted)),
+                                self.focus == Focus::EmaDirectionGateInverted,
+                            ));
+                            lines.push(styled_line(
                                 format!(
                                     "Only Enter When Flat: {}",
                                     bool_label(gate.flat_only_entries)
                                 ),
                                 self.focus == Focus::EmaDirectionGateFlatOnly,
+                            ));
+                            lines.push(styled_line(
+                                format!(
+                                    "Exit on Opposite Cross Blocked by Gate: {}",
+                                    bool_label(gate.exit_on_blocked_cross)
+                                ),
+                                self.focus == Focus::EmaDirectionGateExitBlockedCross,
                             ));
                             lines.push(styled_line(
                                 format!(

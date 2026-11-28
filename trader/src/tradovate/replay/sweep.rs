@@ -6,6 +6,7 @@
 //! parameter-resolution rules; this module also owns the pre-launch resource
 //! estimate and guardrail policy.
 
+use super::regime_context::ReplayRegimeSweepConfig;
 use super::{ReplayFeeSchedule, ReplayMarginConfig};
 use crate::broker::{
     BarKind, BarType, CandleMode, ReplayBarProtectionPolicy, ReplayEngineMode, ReplayFillModel,
@@ -321,6 +322,9 @@ pub(crate) struct ReplaySweepSpec {
     /// live execution configuration or dispatch.
     #[serde(default)]
     pub(crate) replay_markov_orientation_gate: ReplayMarkovOrientationGateConfig,
+    /// Replay-only ATR/ADX gate. It is applied only by the prepared evaluator.
+    #[serde(default)]
+    pub(crate) replay_regime_gate: ReplayRegimeSweepConfig,
     pub(crate) output_dir: std::path::PathBuf,
     pub(crate) output_formats: Vec<ReplaySweepOutputFormat>,
 }
@@ -369,6 +373,7 @@ impl Default for ReplaySweepSpec {
             execution_mode: ReplaySweepExecutionMode::default(),
             guardrails: ReplaySweepGuardrails::default(),
             replay_markov_orientation_gate: ReplayMarkovOrientationGateConfig::default(),
+            replay_regime_gate: ReplayRegimeSweepConfig::default(),
             output_dir: std::path::PathBuf::from("runs"),
             output_formats: default_output_formats(),
         }
@@ -400,6 +405,8 @@ pub(crate) struct ReplaySweepChildSpec {
     pub(crate) margin: Option<ReplayMarginConfig>,
     #[serde(default)]
     pub(crate) replay_markov_orientation_gate: ReplayMarkovOrientationGateConfig,
+    #[serde(default)]
+    pub(crate) replay_regime_gate: ReplayRegimeSweepConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -460,6 +467,32 @@ impl ReplaySweepSpec {
         {
             bail!("replay Markov orientation gate requires execution_mode=prepared_cpu");
         }
+        super::regime_context::validate_regime_gate(self.replay_regime_gate.gate)?;
+        if self.replay_regime_gate.enabled {
+            if self.execution_mode != ReplaySweepExecutionMode::PreparedCpu {
+                bail!("ATR/ADX regime gate requires execution_mode=prepared_cpu");
+            }
+            if !self.bar_type.is_range() {
+                bail!("ATR/ADX regime gate currently requires range trigger bars");
+            }
+            if self.base_strategy.kind != crate::strategy::StrategyKind::Native
+                || !matches!(
+                    self.base_strategy.native_strategy,
+                    crate::strategy::NativeStrategyKind::EmaCross
+                        | crate::strategy::NativeStrategyKind::HmaCross
+                )
+            {
+                bail!(
+                    "ATR/ADX regime gate currently supports native EMA/HMA cross candidates only"
+                );
+            }
+            if self.replay_regime_gate.gate == super::regime_context::RegimeGate::Off {
+                bail!("enabled ATR/ADX regime gate must select an indicator");
+            }
+        }
+        if self.replay_regime_gate.enabled && self.replay_markov_orientation_gate.enabled {
+            bail!("ATR/ADX regime gate cannot be combined with the replay Markov orientation gate");
+        }
         if self.output_dir.as_os_str().is_empty() {
             bail!("output_dir cannot be empty");
         }
@@ -469,6 +502,8 @@ impl ReplaySweepSpec {
             serde_json::to_value(&self.base_strategy).context("serialize base strategy")?;
         let base_markov_encoded = serde_json::to_value(&self.replay_markov_orientation_gate)
             .context("serialize base replay Markov gate")?;
+        let base_regime_encoded = serde_json::to_value(self.replay_regime_gate)
+            .context("serialize base replay ATR/ADX gate")?;
         let mut parameter_paths = BTreeSet::new();
         for parameter in &self.parameters {
             validate_parameter_path(&parameter.path)?;
@@ -484,6 +519,11 @@ impl ReplaySweepSpec {
                         .path
                         .trim_start_matches("replay_markov_orientation_gate."),
                 )?
+            } else if is_regime_parameter_path(&parameter.path) {
+                value_at_path(
+                    &base_regime_encoded,
+                    parameter.path.trim_start_matches("replay_regime_gate."),
+                )?
             } else {
                 value_at_path(&base_strategy_encoded, &parameter.path)?
             };
@@ -495,7 +535,9 @@ impl ReplaySweepSpec {
             }
             let mut unique_values = Vec::new();
             for value in &parameter.values {
-                if !is_scalar_value(value) {
+                if !is_scalar_value(value)
+                    && !(parameter.path == "replay_regime_gate.gate" && value.is_object())
+                {
                     bail!(
                         "sweep parameter {} values must be scalar JSON values",
                         parameter.path
@@ -521,6 +563,11 @@ impl ReplaySweepSpec {
             if is_markov_parameter_path(left) || is_markov_parameter_path(right) {
                 bail!(
                     "replay Markov gate paths are sweepable but cannot be used in strategy constraints"
+                );
+            }
+            if is_regime_parameter_path(left) || is_regime_parameter_path(right) {
+                bail!(
+                    "replay ATR/ADX regime gate paths are sweepable but cannot be used in strategy constraints"
                 );
             }
         }
@@ -741,6 +788,8 @@ impl ReplaySweepSpec {
             .context("serialize base strategy for sweep expansion")?;
         let base_markov_encoded = serde_json::to_value(&self.replay_markov_orientation_gate)
             .context("serialize base replay Markov gate for sweep expansion")?;
+        let base_regime_encoded = serde_json::to_value(self.replay_regime_gate)
+            .context("serialize base replay ATR/ADX gate for sweep expansion")?;
         let mut children = Vec::with_capacity(combinations.len());
 
         for (combination_index, values) in combinations.into_iter().enumerate() {
@@ -763,6 +812,44 @@ impl ReplaySweepSpec {
             .with_context(|| {
                 format!("resolve replay Markov gate child {}", combination_index + 1)
             })?;
+            let resolved_regime_gate =
+                resolve_regime_gate(&self.replay_regime_gate, &parameter_values)?;
+            super::regime_context::validate_regime_gate(resolved_regime_gate.gate).with_context(
+                || {
+                    format!(
+                        "validate replay ATR/ADX gate child {}",
+                        combination_index + 1
+                    )
+                },
+            )?;
+            if resolved_regime_gate.enabled {
+                if !self.bar_type.is_range() {
+                    bail!("each enabled ATR/ADX child requires range trigger bars");
+                }
+                if self.execution_mode != ReplaySweepExecutionMode::PreparedCpu
+                    || resolved_regime_gate.gate == super::regime_context::RegimeGate::Off
+                {
+                    bail!(
+                        "each enabled ATR/ADX child requires prepared_cpu and a selected indicator"
+                    );
+                }
+                if resolved_strategy.kind != crate::strategy::StrategyKind::Native
+                    || !matches!(
+                        resolved_strategy.native_strategy,
+                        crate::strategy::NativeStrategyKind::EmaCross
+                            | crate::strategy::NativeStrategyKind::HmaCross
+                    )
+                {
+                    bail!(
+                        "each enabled ATR/ADX child must resolve to plain native EMA or HMA cross"
+                    );
+                }
+                if resolved_markov_orientation_gate.enabled {
+                    bail!(
+                        "ATR/ADX regime gate cannot be combined with the replay Markov orientation gate"
+                    );
+                }
+            }
             let mut satisfies_constraints = true;
             for constraint in &self.constraints {
                 if !constraint.evaluate(&resolved_strategy)? {
@@ -780,6 +867,8 @@ impl ReplaySweepSpec {
                 .context("serialize resolved child strategy")?;
             let resolved_markov_encoded = serde_json::to_value(&resolved_markov_orientation_gate)
                 .context("serialize resolved replay Markov gate")?;
+            let resolved_regime_encoded = serde_json::to_value(resolved_regime_gate)
+                .context("serialize resolved replay ATR/ADX gate")?;
             let mut overrides = BTreeMap::new();
             for (path, value) in &parameter_values {
                 let (base_root, resolved_root, local_path) = if is_markov_parameter_path(path) {
@@ -787,6 +876,12 @@ impl ReplaySweepSpec {
                         &base_markov_encoded,
                         &resolved_markov_encoded,
                         path.trim_start_matches("replay_markov_orientation_gate."),
+                    )
+                } else if is_regime_parameter_path(path) {
+                    (
+                        &base_regime_encoded,
+                        &resolved_regime_encoded,
+                        path.trim_start_matches("replay_regime_gate."),
                     )
                 } else {
                     (&base_encoded, &resolved_encoded, path.as_str())
@@ -823,6 +918,7 @@ impl ReplaySweepSpec {
                 initial_capital: self.initial_capital,
                 margin: self.margin.clone(),
                 replay_markov_orientation_gate: resolved_markov_orientation_gate,
+                replay_regime_gate: resolved_regime_gate,
             });
         }
         if children.is_empty() && !self.constraints.is_empty() && combination_count > 0 {
@@ -1277,6 +1373,7 @@ const SWEEPABLE_PARAMETER_PATHS: &[&str] = &[
     "native_ema.direction_gate.enabled",
     "native_ema.direction_gate.fast_length",
     "native_ema.direction_gate.slow_length",
+    "native_ema.direction_gate.inverted",
     "native_ema.inverted",
     "native_ema.take_profit_ticks",
     "native_ema.stop_loss_ticks",
@@ -1288,6 +1385,7 @@ const SWEEPABLE_PARAMETER_PATHS: &[&str] = &[
     "native_hma_cross.direction_gate.enabled",
     "native_hma_cross.direction_gate.fast_length",
     "native_hma_cross.direction_gate.slow_length",
+    "native_hma_cross.direction_gate.inverted",
     "native_hma_cross.inverted",
     "native_hma_cross.take_profit_ticks",
     "native_hma_cross.stop_loss_ticks",
@@ -1300,6 +1398,7 @@ const SWEEPABLE_PARAMETER_PATHS: &[&str] = &[
     "native_volume_hma_cross.direction_gate.enabled",
     "native_volume_hma_cross.direction_gate.fast_length",
     "native_volume_hma_cross.direction_gate.slow_length",
+    "native_volume_hma_cross.direction_gate.inverted",
     "native_volume_hma_cross.calculation_mode",
     "native_volume_hma_cross.inverted",
     "native_volume_hma_cross.take_profit_ticks",
@@ -1380,6 +1479,7 @@ const SWEEPABLE_PARAMETER_PATHS: &[&str] = &[
     "native_volume_ema_cross.direction_gate.enabled",
     "native_volume_ema_cross.direction_gate.fast_length",
     "native_volume_ema_cross.direction_gate.slow_length",
+    "native_volume_ema_cross.direction_gate.inverted",
     "native_volume_ema_cross.inverted",
     "native_volume_ema_cross.take_profit_ticks",
     "native_volume_ema_cross.stop_loss_ticks",
@@ -1469,6 +1569,9 @@ const SWEEPABLE_PARAMETER_PATHS: &[&str] = &[
     "replay_markov_orientation_gate.neutral_below_efficiency_ratio",
     "replay_markov_orientation_gate.normal_override_above_efficiency_ratio",
     "replay_markov_orientation_gate.neutral_action",
+    "replay_regime_gate.enabled",
+    "replay_regime_gate.mode",
+    "replay_regime_gate.gate",
 ];
 
 fn validate_parameter_path(path: &str) -> Result<()> {
@@ -1482,6 +1585,10 @@ fn validate_parameter_path(path: &str) -> Result<()> {
 
 fn is_markov_parameter_path(path: &str) -> bool {
     path.starts_with("replay_markov_orientation_gate.")
+}
+
+fn is_regime_parameter_path(path: &str) -> bool {
+    path.starts_with("replay_regime_gate.")
 }
 
 fn resolve_markov_orientation_gate(
@@ -1500,6 +1607,19 @@ fn resolve_markov_orientation_gate(
         .validate()
         .map_err(|error| anyhow::anyhow!("replay Markov gate {error}"))?;
     Ok(resolved)
+}
+
+fn resolve_regime_gate(
+    base: &ReplayRegimeSweepConfig,
+    values: &BTreeMap<String, Value>,
+) -> Result<ReplayRegimeSweepConfig> {
+    let mut encoded = serde_json::to_value(base).context("serialize replay ATR/ADX gate")?;
+    for (path, value) in values {
+        if let Some(local_path) = path.strip_prefix("replay_regime_gate.") {
+            set_value_at_path(&mut encoded, local_path, value.clone())?;
+        }
+    }
+    serde_json::from_value(encoded).context("deserialize replay ATR/ADX gate")
 }
 
 fn is_scalar_value(value: &Value) -> bool {
@@ -1555,7 +1675,7 @@ fn resolve_strategy_unchecked(
 ) -> Result<ExecutionStrategyConfig> {
     let mut encoded = serde_json::to_value(base).context("serialize base strategy")?;
     for (path, value) in values {
-        if !is_markov_parameter_path(path) {
+        if !is_markov_parameter_path(path) && !is_regime_parameter_path(path) {
             set_value_at_path(&mut encoded, path, value.clone())?;
         }
     }
@@ -1659,6 +1779,7 @@ mod tests {
             execution_mode: ReplaySweepExecutionMode::BatchCpu,
             guardrails: ReplaySweepGuardrails::default(),
             replay_markov_orientation_gate: ReplayMarkovOrientationGateConfig::default(),
+            replay_regime_gate: ReplayRegimeSweepConfig::default(),
             output_dir: "runs/ema-mes".into(),
             output_formats: vec![
                 ReplaySweepOutputFormat::JsonSummary,
@@ -1774,6 +1895,195 @@ mod tests {
     }
 
     #[test]
+    fn expands_regime_gate_mode_and_indicator_parameter_paths() {
+        use super::super::regime_context::{
+            RegimeGate, RegimeMode, ReplayRegimeSweepConfig, SlopeDirection,
+        };
+
+        let mut spec = sample_spec();
+        spec.execution_mode = ReplaySweepExecutionMode::PreparedCpu;
+        spec.bar_type = BarType::range(10);
+        spec.replay_regime_gate = ReplayRegimeSweepConfig {
+            enabled: true,
+            mode: RegimeMode::Permission,
+            gate: RegimeGate::Atr100Slope {
+                permission: SlopeDirection::Rising,
+            },
+        };
+        spec.parameters = vec![
+            ReplaySweepParameter {
+                path: "replay_regime_gate.mode".into(),
+                values: vec![
+                    Value::String("permission".into()),
+                    Value::String("orientation".into()),
+                ],
+            },
+            ReplaySweepParameter {
+                path: "replay_regime_gate.gate".into(),
+                values: vec![
+                    serde_json::to_value(RegimeGate::Atr100Slope {
+                        permission: SlopeDirection::Rising,
+                    })
+                    .unwrap(),
+                    serde_json::to_value(RegimeGate::Adx14Slope {
+                        permission: SlopeDirection::Falling,
+                        minimum: Some(20.0),
+                    })
+                    .unwrap(),
+                ],
+            },
+        ];
+        spec.max_runs = 4;
+        spec.parallelism = 1;
+        let plan = spec.plan().expect("valid replay regime gate grid");
+        assert_eq!(plan.children.len(), 4);
+        assert_eq!(
+            plan.children[0].replay_regime_gate.mode,
+            RegimeMode::Permission
+        );
+        assert_eq!(
+            plan.children[1].replay_regime_gate.mode,
+            RegimeMode::Permission
+        );
+        assert_eq!(
+            plan.children[1].replay_regime_gate.gate,
+            RegimeGate::Adx14Slope {
+                permission: SlopeDirection::Falling,
+                minimum: Some(20.0),
+            }
+        );
+        assert_eq!(
+            plan.children[2].replay_regime_gate.mode,
+            RegimeMode::Orientation
+        );
+        assert!(
+            plan.children[1]
+                .overrides
+                .contains_key("replay_regime_gate.gate")
+        );
+    }
+
+    #[test]
+    fn regime_adx_minima_must_be_finite_and_nonnegative() {
+        use super::super::regime_context::{
+            RegimeGate, RegimeMode, ReplayRegimeSweepConfig, SlopeDirection,
+        };
+
+        let mut spec = sample_spec();
+        spec.execution_mode = ReplaySweepExecutionMode::PreparedCpu;
+        spec.bar_type = BarType::range(10);
+        spec.replay_regime_gate = ReplayRegimeSweepConfig {
+            enabled: true,
+            mode: RegimeMode::Permission,
+            gate: RegimeGate::Adx14Slope {
+                permission: SlopeDirection::Rising,
+                minimum: Some(-1.0),
+            },
+        };
+        assert!(
+            spec.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("slope minimum")
+        );
+
+        spec.replay_regime_gate.gate = RegimeGate::Adx14Slope {
+            permission: SlopeDirection::Rising,
+            minimum: Some(f64::NAN),
+        };
+        assert!(
+            spec.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("slope minimum")
+        );
+
+        spec.replay_regime_gate.gate = RegimeGate::Adx14Level { minimum: -1.0 };
+        assert!(
+            spec.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("level minimum")
+        );
+    }
+
+    #[test]
+    fn replay_regime_gate_rejects_non_range_triggers_during_spec_validation() {
+        use super::super::regime_context::{
+            RegimeGate, RegimeMode, ReplayRegimeSweepConfig, SlopeDirection,
+        };
+
+        let mut spec = sample_spec();
+        spec.execution_mode = ReplaySweepExecutionMode::PreparedCpu;
+        spec.replay_regime_gate = ReplayRegimeSweepConfig {
+            enabled: true,
+            mode: RegimeMode::Permission,
+            gate: RegimeGate::Atr100Slope {
+                permission: SlopeDirection::Rising,
+            },
+        };
+        assert!(
+            spec.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("requires range trigger bars")
+        );
+
+        spec.bar_type = BarType::range(10);
+        assert!(spec.validate().is_ok());
+    }
+
+    #[test]
+    fn swept_regime_gate_rejects_non_range_child_before_replay_preparation() {
+        let mut spec = sample_spec();
+        spec.execution_mode = ReplaySweepExecutionMode::PreparedCpu;
+        spec.parameters = vec![ReplaySweepParameter {
+            path: "replay_regime_gate.enabled".into(),
+            values: vec![Value::Bool(false), Value::Bool(true)],
+        }];
+
+        let error = spec
+            .plan()
+            .expect_err("an enabled swept gate must reject minute triggers");
+        assert!(
+            format!("{error:#}").contains("each enabled ATR/ADX child requires range trigger bars")
+        );
+    }
+
+    #[test]
+    fn planning_rejects_invalid_swept_regime_gate_minimum() {
+        use super::super::regime_context::{
+            RegimeGate, RegimeMode, ReplayRegimeSweepConfig, SlopeDirection,
+        };
+
+        let mut spec = sample_spec();
+        spec.execution_mode = ReplaySweepExecutionMode::PreparedCpu;
+        spec.bar_type = BarType::range(10);
+        spec.replay_regime_gate = ReplayRegimeSweepConfig {
+            enabled: true,
+            mode: RegimeMode::Permission,
+            gate: RegimeGate::Adx14Slope {
+                permission: SlopeDirection::Rising,
+                minimum: Some(10.0),
+            },
+        };
+        spec.parameters = vec![ReplaySweepParameter {
+            path: "replay_regime_gate.gate".into(),
+            values: vec![
+                serde_json::to_value(RegimeGate::Adx14Level { minimum: -1.0 })
+                    .expect("serialize invalid swept gate"),
+            ],
+        }];
+
+        let error = spec
+            .plan()
+            .expect_err("invalid swept gate must fail planning");
+        assert!(
+            format!("{error:#}").contains("ADX14 level minimum must be finite and nonnegative")
+        );
+    }
+
+    #[test]
     fn execution_mode_parses_stable_cli_aliases() {
         assert_eq!(
             ReplaySweepExecutionMode::parse("batch-cpu").expect("batch mode"),
@@ -1858,6 +2168,21 @@ mod tests {
 
         enabled.execution_mode = ReplaySweepExecutionMode::PreparedCpu;
         assert!(enabled.validate().is_ok());
+    }
+
+    #[test]
+    fn replay_regime_gate_constraint_paths_are_rejected_cleanly() {
+        let mut spec = sample_spec();
+        spec.constraints = vec![ReplaySweepConstraint::Equal {
+            left: "replay_regime_gate.enabled".to_string(),
+            right: "native_ema.inverted".to_string(),
+        }];
+        let error = spec
+            .validate()
+            .expect_err("regime-gate fields are not strategy constraint paths");
+        assert!(format!("{error:#}").contains(
+            "replay ATR/ADX regime gate paths are sweepable but cannot be used in strategy constraints"
+        ));
     }
 
     #[test]

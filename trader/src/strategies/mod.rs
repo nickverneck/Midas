@@ -20,6 +20,8 @@ pub enum StrategySignal {
     Hold,
     EnterLong,
     EnterShort,
+    /// Flatten the current position without reversing into the blocked side.
+    ExitPosition,
     ExitLongOnShortSignal,
 }
 
@@ -29,6 +31,7 @@ impl StrategySignal {
             Self::Hold => "Hold",
             Self::EnterLong => "Buy",
             Self::EnterShort => "Sell",
+            Self::ExitPosition => "Exit",
             Self::ExitLongOnShortSignal => "Exit Long",
         }
     }

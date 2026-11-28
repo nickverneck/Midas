@@ -282,6 +282,13 @@ impl App {
         if let Some(overlay) = overlay.as_ref() {
             title.push_str(" | Visuals ");
             title.push_str(&overlay.label.to_uppercase());
+            chart_prices.extend(
+                overlay
+                    .indicator_segments
+                    .iter()
+                    .flat_map(|segment| [segment.start.1, segment.end.1]),
+            );
+            chart_prices.extend(overlay.glyphs.iter().map(|glyph| glyph.center.1));
         }
         let (min_close, max_close) = chart_prices
             .iter()
