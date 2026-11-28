@@ -335,7 +335,8 @@
 .empty-saved { padding: 14px 0; color: #918c80; font-size: 11px; }
 .icon { display: grid; place-items: center; border: 0; background: transparent; color: inherit; }
 .toast { position: fixed; z-index: 80; right: 24px; bottom: 22px; padding: 11px 15px; border-radius: 9px; background: #2d332b; color: #fff; font-size: 11px; box-shadow: 0 6px 24px #0002; }
-.modal-card { position: fixed; inset: 0; width: min(1040px, calc(100vw - 36px)); max-height: calc(100dvh - 36px); min-height: 0; display: flex; flex-direction: column; overflow: hidden; margin: auto; padding: 0; border: 1px solid #e8e5dc; border-radius: 14px; background: #fbfaf7; color: inherit; box-shadow: 0 18px 60px #161a1740; }
+.modal-card { position: fixed; inset: 0; width: min(1040px, calc(100vw - 36px)); max-height: calc(100dvh - 36px); min-height: 0; flex-direction: column; overflow: hidden; margin: auto; padding: 0; border: 1px solid #e8e5dc; border-radius: 14px; background: #fbfaf7; color: inherit; box-shadow: 0 18px 60px #161a1740; }
+.modal-card[open] { display: flex; }
 .modal-card::backdrop { background: #24292070; }
 .provider-card { width: min(980px, calc(100vw - 36px)); }
 .analysis-card { width: min(1200px, calc(100vw - 36px)); }
