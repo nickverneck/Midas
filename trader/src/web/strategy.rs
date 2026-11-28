@@ -132,6 +132,22 @@ struct SweepInfo {
     sweep_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     dataset_view_id: Option<String>,
+    #[serde(rename = "nativeStrategy", skip_serializing_if = "Option::is_none")]
+    native_strategy: Option<String>,
+    #[serde(rename = "feeSchedule", skip_serializing_if = "Option::is_none")]
+    fee_schedule: Option<SweepFeeSchedule>,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct SweepFeeSchedule {
+    name: String,
+    currency: String,
+    commission_per_contract: f64,
+    exchange_per_contract: f64,
+    clearing_per_contract: f64,
+    regulatory_per_contract: f64,
+    misc_per_contract: f64,
 }
 
 #[derive(Deserialize)]
@@ -432,6 +448,45 @@ async fn catalog(State(state): State<ApiState>) -> ApiResult<Json<Value>> {
                 name: name.into(),
                 sweep_id: sweep_id.into(),
                 dataset_view_id: Some(dataset.into()),
+                native_strategy: doc
+                    .pointer("/base_strategy/native_strategy")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                fee_schedule: doc
+                    .get("primary_fee_schedule")
+                    .and_then(Value::as_object)
+                    .map(|schedule| SweepFeeSchedule {
+                        name: schedule
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("fee_neutral")
+                            .to_owned(),
+                        currency: schedule
+                            .get("currency")
+                            .and_then(Value::as_str)
+                            .unwrap_or("USD")
+                            .to_owned(),
+                        commission_per_contract: schedule
+                            .get("commission_per_contract")
+                            .and_then(Value::as_f64)
+                            .unwrap_or_default(),
+                        exchange_per_contract: schedule
+                            .get("exchange_per_contract")
+                            .and_then(Value::as_f64)
+                            .unwrap_or_default(),
+                        clearing_per_contract: schedule
+                            .get("clearing_per_contract")
+                            .and_then(Value::as_f64)
+                            .unwrap_or_default(),
+                        regulatory_per_contract: schedule
+                            .get("regulatory_per_contract")
+                            .and_then(Value::as_f64)
+                            .unwrap_or_default(),
+                        misc_per_contract: schedule
+                            .get("misc_per_contract")
+                            .and_then(Value::as_f64)
+                            .unwrap_or_default(),
+                    }),
             });
         }
     }
@@ -839,6 +894,13 @@ fn configure_lua_spec(
     output_dir: &FsPath,
     source: &str,
 ) -> Result<(), &'static str> {
+    if spec
+        .pointer("/base_strategy/kind")
+        .and_then(Value::as_str)
+        != Some("Native")
+    {
+        return Err("Lua replay requires a Native replay preset.");
+    }
     if !spec
         .get("base_strategy")
         .and_then(Value::as_object)
@@ -846,6 +908,7 @@ fn configure_lua_spec(
     {
         return Err("Selected sweep has no supported base strategy.");
     }
+    inherit_lua_protection_parameters(spec)?;
     let name = spec
         .get("name")
         .and_then(Value::as_str)
@@ -886,6 +949,93 @@ fn configure_lua_spec(
     lua.insert("memory_limit_bytes".into(), json!(8 * 1024 * 1024));
     lua.insert("instruction_limit".into(), json!(100_000));
     base.insert("lua".into(), Value::Object(lua));
+    Ok(())
+}
+
+fn inherit_lua_protection_parameters(spec: &mut Value) -> Result<(), &'static str> {
+    const PROTECTION_PATHS: [(&str, &str); 12] = [
+        (
+            "native_hma.take_profit_ticks",
+            "/base_strategy/native_hma/take_profit_ticks",
+        ),
+        (
+            "native_hma.stop_loss_ticks",
+            "/base_strategy/native_hma/stop_loss_ticks",
+        ),
+        (
+            "native_ema.take_profit_ticks",
+            "/base_strategy/native_ema/take_profit_ticks",
+        ),
+        (
+            "native_ema.stop_loss_ticks",
+            "/base_strategy/native_ema/stop_loss_ticks",
+        ),
+        (
+            "native_hma_cross.take_profit_ticks",
+            "/base_strategy/native_hma_cross/take_profit_ticks",
+        ),
+        (
+            "native_hma_cross.stop_loss_ticks",
+            "/base_strategy/native_hma_cross/stop_loss_ticks",
+        ),
+        (
+            "native_volume_hma_cross.take_profit_ticks",
+            "/base_strategy/native_volume_hma_cross/take_profit_ticks",
+        ),
+        (
+            "native_volume_hma_cross.stop_loss_ticks",
+            "/base_strategy/native_volume_hma_cross/stop_loss_ticks",
+        ),
+        (
+            "native_volume_ema_cross.take_profit_ticks",
+            "/base_strategy/native_volume_ema_cross/take_profit_ticks",
+        ),
+        (
+            "native_volume_ema_cross.stop_loss_ticks",
+            "/base_strategy/native_volume_ema_cross/stop_loss_ticks",
+        ),
+        (
+            "native_adx.take_profit_ticks",
+            "/base_strategy/native_adx/take_profit_ticks",
+        ),
+        (
+            "native_adx.stop_loss_ticks",
+            "/base_strategy/native_adx/stop_loss_ticks",
+        ),
+    ];
+    let Some(parameters) = spec.get("parameters").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    let mut inherited = Vec::new();
+    for parameter in parameters {
+        let Some(path) = parameter.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some((_, pointer)) = PROTECTION_PATHS.iter().find(|(allowed, _)| *allowed == path)
+        else {
+            continue;
+        };
+        let Some(value) = parameter
+            .get("values")
+            .and_then(Value::as_array)
+            .and_then(|values| values.first())
+        else {
+            continue;
+        };
+        let Some(ticks) = value.as_f64() else {
+            return Err("Lua replay TP/SL values must be numeric ticks.");
+        };
+        if !ticks.is_finite() || ticks < 0.0 {
+            return Err("Lua replay TP/SL values must be finite and non-negative.");
+        }
+        inherited.push((*pointer, value.clone()));
+    }
+    for (pointer, value) in inherited {
+        let target = spec
+            .pointer_mut(pointer)
+            .ok_or("Selected sweep has no supported protection field.")?;
+        *target = value;
+    }
     Ok(())
 }
 async fn read_capped(reader: Option<tokio::process::ChildStdout>, limit: usize) -> Vec<u8> {
@@ -1158,12 +1308,35 @@ mod tests {
     use super::*;
     #[test]
     fn lua_sweep_preserves_formats_and_base_lua_options() {
-        let mut spec = json!({"name":"Base","output_formats":["csv"],"base_strategy":{"kind":"EMA","lua":{"custom":"retained"}}});
+        let mut spec = json!({"name":"Base","output_formats":["csv"],"base_strategy":{"kind":"Native","lua":{"custom":"retained"}}});
         configure_lua_spec(&mut spec, FsPath::new("/tmp/out"), "return 1").unwrap();
         assert_eq!(spec["output_formats"], json!(["csv", "json_summary"]));
         assert_eq!(spec["base_strategy"]["lua"]["custom"], json!("retained"));
         assert_eq!(spec["base_strategy"]["lua"]["source"], json!("return 1"));
         assert_eq!(spec["execution_mode"], json!("isolated_services"));
+    }
+
+    #[test]
+    fn lua_sweep_inherits_first_tp_sl_values_from_context() {
+        let mut spec = json!({
+            "name": "EMA context",
+            "base_strategy": {
+                "kind": "Native",
+                "native_ema": {"fast_length": 10, "slow_length": 30, "take_profit_ticks": 0, "stop_loss_ticks": 0}
+            },
+            "parameters": [
+                {"path": "native_ema.fast_length", "values": [10, 12]},
+                {"path": "native_ema.take_profit_ticks", "values": [20, 30]},
+                {"path": "native_ema.stop_loss_ticks", "values": [10, 15]}
+            ]
+        });
+
+        configure_lua_spec(&mut spec, FsPath::new("/tmp/out"), "return 'hold'").unwrap();
+
+        assert_eq!(spec["base_strategy"]["native_ema"]["take_profit_ticks"], json!(20));
+        assert_eq!(spec["base_strategy"]["native_ema"]["stop_loss_ticks"], json!(10));
+        assert_eq!(spec["base_strategy"]["native_ema"]["fast_length"], json!(10));
+        assert_eq!(spec["parameters"], json!([]));
     }
     #[tokio::test]
     async fn lua_summary_requires_exact_single_run_counts() {

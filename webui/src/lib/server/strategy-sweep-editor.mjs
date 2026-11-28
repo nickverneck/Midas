@@ -2,11 +2,33 @@ export const MAX_SWEEP_DIMENSIONS = 8;
 export const MAX_VALUES_PER_DIMENSION = 16;
 export const MAX_SWEEP_COMBINATIONS = 32;
 export const MAX_SWEEP_NAME_LENGTH = 100;
+/** @type {Readonly<Record<NativeStrategyName, string>>} */
+export const NATIVE_STRATEGIES = Object.freeze({
+	HmaAngle: 'HMA Angle',
+	EmaCross: 'EMA Crossover',
+	HmaCross: 'HMA Crossover',
+	HeikinAshiColor: 'Heikin-Ashi Color',
+	VolumeAdaptiveHmaCross: 'Volume-Adaptive HMA',
+	VolumeAdaptiveEmaCross: 'Volume-Adaptive EMA',
+	Adx: 'ADX Trend Regime'
+});
+/** @type {Readonly<Record<NativeStrategyName, string>>} */
+const NATIVE_PARAMETER_PREFIX = Object.freeze({
+	HmaAngle: 'native_hma.',
+	EmaCross: 'native_ema.',
+	HmaCross: 'native_hma_cross.',
+	HeikinAshiColor: '',
+	VolumeAdaptiveHmaCross: 'native_volume_hma_cross.',
+	VolumeAdaptiveEmaCross: 'native_volume_ema_cross.',
+	Adx: 'native_adx.'
+});
 
 /** @typedef {{path: string, values: Array<string | number | boolean>}} EditedParameter */
+/** @typedef {'HmaAngle' | 'EmaCross' | 'HmaCross' | 'HeikinAshiColor' | 'VolumeAdaptiveHmaCross' | 'VolumeAdaptiveEmaCross' | 'Adx'} NativeStrategyName */
+/** @typedef {{name: string, parameters: EditedParameter[], nativeStrategy?: NativeStrategyName}} SweepEditorInput */
 
 /** Validate and bound the editable part of a cloned native replay spec. */
-/** @param {Record<string, any>} source @param {{name: string, parameters: EditedParameter[]}} input @param {string} outputDir @param {string} sweepId */
+/** @param {Record<string, any>} source @param {SweepEditorInput} input @param {string} outputDir @param {string} sweepId */
 export function createEditedSweep(source, input, outputDir, sweepId) {
 	if (!source || typeof source !== 'object' || Array.isArray(source)) throw new Error('Selected catalog sweep is not a native replay specification.');
 	if (typeof input?.name !== 'string' || !input.name.trim() || input.name.trim().length > MAX_SWEEP_NAME_LENGTH) {
@@ -42,11 +64,28 @@ export function createEditedSweep(source, input, outputDir, sweepId) {
 	if (source.base_strategy == null || typeof source.base_strategy !== 'object' || Array.isArray(source.base_strategy)) {
 		throw new Error('Selected sweep has no supported base strategy.');
 	}
+	if (input.nativeStrategy !== undefined && !Object.hasOwn(NATIVE_STRATEGIES, input.nativeStrategy)) {
+		throw new Error('Select a supported Native Rust strategy.');
+	}
+	if (input.nativeStrategy !== undefined) {
+		const prefix = NATIVE_PARAMETER_PREFIX[input.nativeStrategy];
+		for (const parameter of parameters) {
+			if (parameter.path !== 'order_qty' && (!prefix || !parameter.path.startsWith(prefix))) {
+				throw new Error(`Parameter ${parameter.path} does not belong to the selected ${NATIVE_STRATEGIES[input.nativeStrategy]} strategy.`);
+			}
+		}
+	}
 	if (typeof source.sweep_id !== 'string' || typeof source.name !== 'string' || !source.base_dataset_view) {
 		throw new Error('Selected sweep is not a supported native replay specification.');
 	}
+	const baseStrategy = { ...source.base_strategy };
+	if (input.nativeStrategy !== undefined) {
+		baseStrategy.kind = 'Native';
+		baseStrategy.native_strategy = input.nativeStrategy;
+	}
 	return {
 		...source,
+		base_strategy: baseStrategy,
 		name: input.name.trim(),
 		sweep_id: sweepId,
 		parameters,

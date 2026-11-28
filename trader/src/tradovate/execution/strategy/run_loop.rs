@@ -326,10 +326,9 @@ pub(crate) fn maybe_run_execution_strategy(
         session.execution_runtime.replay_bar_ordinal;
 
     let current_qty = effective_market_position_qty(session);
-    let (signal_bar, mut signal, mut summary, mut debug_summary) = if session
-        .execution_config
-        .native_strategy
-        == NativeStrategyKind::EmaCross
+    let is_native_strategy = session.execution_config.kind == StrategyKind::Native;
+    let (signal_bar, mut signal, mut summary, mut debug_summary) = if is_native_strategy
+        && session.execution_config.native_strategy == NativeStrategyKind::EmaCross
         && (!session.replay_enabled
             || session.cfg.replay_evaluator_mode == crate::broker::ReplayEvaluatorMode::Streaming)
     {
@@ -418,7 +417,8 @@ pub(crate) fn maybe_run_execution_strategy(
         };
         session.execution_runtime.ema_execution = ema_runtime;
         result
-    } else if session.execution_config.native_strategy == NativeStrategyKind::VolumeAdaptiveEmaCross
+    } else if is_native_strategy
+        && session.execution_config.native_strategy == NativeStrategyKind::VolumeAdaptiveEmaCross
         && (!session.replay_enabled
             || session.cfg.replay_evaluator_mode == crate::broker::ReplayEvaluatorMode::Streaming)
     {
@@ -497,8 +497,9 @@ pub(crate) fn maybe_run_execution_strategy(
         };
         session.execution_runtime.volume_ema_cross_execution = ema_runtime;
         result
-    } else if (!session.replay_enabled
-        || session.cfg.replay_evaluator_mode == crate::broker::ReplayEvaluatorMode::Streaming)
+    } else if is_native_strategy
+        && (!session.replay_enabled
+            || session.cfg.replay_evaluator_mode == crate::broker::ReplayEvaluatorMode::Streaming)
         && session.execution_config.native_strategy == NativeStrategyKind::HmaCross
         && session.execution_config.native_hma_cross.calculation_mode
             == crate::strategies::hma_cross::HmaCalculationMode::Incremental

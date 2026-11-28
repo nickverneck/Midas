@@ -87,8 +87,8 @@ function contained(root: string, candidate: string): boolean {
 	return rel === '' || (!rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel));
 }
 
-async function discoverSpecs(): Promise<Array<{ id: string; name: string; sweepId: string; datasetViewId?: string }>> {
-	const output: Array<{ id: string; name: string; sweepId: string; datasetViewId?: string }> = [];
+async function discoverSpecs(): Promise<Array<{ id: string; name: string; sweepId: string; datasetViewId?: string; nativeStrategy?: string }>> {
+	const output: Array<{ id: string; name: string; sweepId: string; datasetViewId?: string; nativeStrategy?: string }> = [];
 	async function visit(dir: string): Promise<void> {
 		let entries;
 		try { entries = await readdir(dir, { withFileTypes: true }); } catch { return; }
@@ -109,7 +109,7 @@ async function discoverSpecs(): Promise<Array<{ id: string; name: string; sweepI
 				if (info.size > 2_000_000) continue;
 				const spec = JSON.parse(await readFile(canonical, 'utf8'));
 				if (typeof spec.sweep_id !== 'string' || typeof spec.name !== 'string' || !spec.base_dataset_view) continue;
-				output.push({ id: Buffer.from(relative(specsRoot, canonical)).toString('base64url'), name: spec.name, sweepId: spec.sweep_id, datasetViewId: spec.base_dataset_view.id });
+				output.push({ id: Buffer.from(relative(specsRoot, canonical)).toString('base64url'), name: spec.name, sweepId: spec.sweep_id, datasetViewId: spec.base_dataset_view.id, nativeStrategy: spec.base_strategy?.native_strategy });
 			} catch { /* Only valid native JSON sweep specs appear in the catalog. */ }
 		}
 	}
@@ -257,8 +257,8 @@ export async function createStrategySweep(event: RequestEvent): Promise<Response
 	if (Buffer.byteLength(rawBody, 'utf8') > 32_768) throw new BridgeError(413, 'Strategy request body is too large.');
 	let body: any;
 	try { body = JSON.parse(rawBody); } catch { throw new BridgeError(400, 'Request body must be JSON.'); }
-	if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some(key => !['sourceSweepId', 'name', 'parameters'].includes(key))) {
-		throw new BridgeError(400, 'Expected sourceSweepId, name, and parameters only.');
+	if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some(key => !['sourceSweepId', 'name', 'parameters', 'nativeStrategy'].includes(key))) {
+		throw new BridgeError(400, 'Expected sourceSweepId, name, parameters, and optional nativeStrategy only.');
 	}
 	if ([...jobs.values()].some(job => job.status === 'queued' || job.status === 'running')) throw new BridgeError(409, 'A strategy job is already active.');
 	const selected = await specById(body.sourceSweepId);
@@ -280,7 +280,7 @@ export async function createStrategySweep(event: RequestEvent): Promise<Response
 		if (/^Guardrail:/m.test(validation.output)) throw new BridgeError(400, `Native sweep exceeds a guardrail: ${validation.output.split('\n').find(line => line.startsWith('Guardrail:'))}`);
 		if (/large-sweep confirmation threshold/i.test(validation.output)) throw new BridgeError(400, 'Native sweep requires large-sweep confirmation and cannot be created through this bounded editor.');
 		await rename(draftPath, specPath);
-		return Response.json({ id: Buffer.from(relative(specsRoot, specPath)).toString('base64url'), name: spec.name, sweepId: spec.sweep_id, datasetViewId: selected.spec.base_dataset_view?.id, sourceSweepId: selected.spec.sweep_id, parameters: spec.parameters }, { status: 201, headers: { 'cache-control': 'no-store' } });
+		return Response.json({ id: Buffer.from(relative(specsRoot, specPath)).toString('base64url'), name: spec.name, sweepId: spec.sweep_id, datasetViewId: selected.spec.base_dataset_view?.id, nativeStrategy: spec.base_strategy?.native_strategy, sourceSweepId: selected.spec.sweep_id, parameters: spec.parameters }, { status: 201, headers: { 'cache-control': 'no-store' } });
 	} catch (error) {
 		await rm(directory, { recursive: true, force: true }).catch(() => undefined);
 		if (error instanceof BridgeError) throw error;

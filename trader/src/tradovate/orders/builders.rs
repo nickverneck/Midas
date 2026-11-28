@@ -173,7 +173,12 @@ pub(super) fn signed_stop_loss_offset(order_action: &str, offset: f64) -> f64 {
 }
 
 pub(crate) fn native_order_strategy_enabled(session: &SessionState) -> bool {
-    if session.execution_config.kind != StrategyKind::Native {
+    let lua_replay = session.execution_config.kind == StrategyKind::Lua
+        && session.session_kind == crate::broker::SessionKind::Replay
+        && session.replay_enabled
+        && !session.hosted_replay_orders
+        && session.execution_config.native_execution_path == NativeExecutionPath::Guarded;
+    if session.execution_config.kind != StrategyKind::Native && !lua_replay {
         return false;
     }
     active_native_uses_trailing_stop(session)

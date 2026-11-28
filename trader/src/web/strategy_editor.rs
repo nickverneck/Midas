@@ -11,6 +11,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
+use crate::strategy::NativeStrategyKind;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -65,6 +66,8 @@ struct Request {
     source_sweep_id: String,
     name: String,
     parameters: Vec<Parameter>,
+    #[serde(rename = "nativeStrategy")]
+    native_strategy: Option<NativeStrategyKind>,
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -162,6 +165,23 @@ async fn create(
                 "Sweep grid may contain at most {MAX_COMBINATIONS} combinations."
             )));
         }
+        if let Some(strategy) = req.native_strategy {
+            let prefix = match strategy {
+                NativeStrategyKind::HmaAngle => "native_hma.",
+                NativeStrategyKind::EmaCross => "native_ema.",
+                NativeStrategyKind::HmaCross => "native_hma_cross.",
+                NativeStrategyKind::HeikinAshiColor => "",
+                NativeStrategyKind::VolumeAdaptiveHmaCross => "native_volume_hma_cross.",
+                NativeStrategyKind::VolumeAdaptiveEmaCross => "native_volume_ema_cross.",
+                NativeStrategyKind::Adx => "native_adx.",
+            };
+            if p.path != "order_qty" && (prefix.is_empty() || !p.path.starts_with(prefix)) {
+                return Err(bad(format!(
+                    "Parameter {} does not belong to the selected {:?} strategy.",
+                    p.path, strategy
+                )));
+            }
+        }
     }
     let (source_path, mut spec) = load_source(&s, &req.source_sweep_id).await?;
     if spec
@@ -185,6 +205,11 @@ async fn create(
         .and_then(Value::as_str)
         .ok_or_else(|| bad("Selected sweep is not a supported native replay specification."))?
         .to_owned();
+    if let Some(strategy) = req.native_strategy {
+        spec["base_strategy"]["kind"] = json!("Native");
+        spec["base_strategy"]["native_strategy"] =
+            serde_json::to_value(strategy).map_err(|_| internal())?;
+    }
     let id = new_id();
     let sweep_id = format!("webui_{}", id.replace('-', ""));
     let dir = s.created.join(&id);
@@ -219,7 +244,7 @@ async fn create(
         if output.to_lowercase().contains("large-sweep confirmation threshold") { return Err(bad("Native sweep requires large-sweep confirmation and cannot be created through this bounded editor.")); }
         fs::rename(&draft,&final_path).await.map_err(|_|internal())?;
         let rel=final_path.strip_prefix(&s.root).map_err(|_|internal())?.to_string_lossy().replace('\\',"/");
-        Ok((StatusCode::CREATED,Json(json!({"id":encode(rel.as_bytes()),"name":spec["name"],"sweepId":spec["sweep_id"],"datasetViewId":dataset,"sourceSweepId":source_sweep,"parameters":spec["parameters"]}))))
+        Ok((StatusCode::CREATED,Json(json!({"id":encode(rel.as_bytes()),"name":spec["name"],"sweepId":spec["sweep_id"],"datasetViewId":dataset,"nativeStrategy":spec.pointer("/base_strategy/native_strategy"),"sourceSweepId":source_sweep,"parameters":spec["parameters"]}))))
     }.await;
     if result.is_err() {
         let _ = fs::remove_dir_all(cleanup_dir).await;

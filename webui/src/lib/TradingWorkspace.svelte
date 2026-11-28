@@ -2,9 +2,8 @@
  import { fetchStoredCachePage } from '$lib/cache-request.mjs';
  import { onMount, tick } from 'svelte';
  import ReplayResults from '$lib/ReplayResults.svelte';
- import LuaPrototype from '$lib/LuaPrototype.svelte';
+ import StrategyBuilder from '$lib/StrategyBuilder.svelte';
  import SweepHeatmap from '$lib/SweepHeatmap.svelte';
- import StrategySweepEditor from '$lib/StrategySweepEditor.svelte';
  import ReplayJobProgress from '$lib/ReplayJobProgress.svelte';
  import StrategyCandidateImport from '$lib/StrategyCandidateImport.svelte';
  import StandaloneMarketSource from '$lib/StandaloneMarketSource.svelte';
@@ -12,13 +11,13 @@
  import { RequestEpoch } from '$lib/request-epoch';
  import { createChartEx, defaultHorzScaleBehavior, CandlestickSeries, ColorType, type IChartApi, type UTCTimestamp } from 'lightweight-charts';
  import Papa from 'papaparse';
- import { Activity, BarChart3, Bookmark, ChevronDown, Play, SlidersHorizontal, Trash2, Upload, RefreshCw } from 'lucide-svelte';
- type Candle={time:UTCTimestamp;open:number;high:number;low:number;close:number}; type Saved={id:number;name:string;symbol:string;timeframe:string;barType:string;strategy:string;ha:boolean;updated:string};
+ import { Activity, BarChart3, Bookmark, ChevronDown, FolderOpen, Play, Plus, Trash2, Upload, RefreshCw } from 'lucide-svelte';
+ type Candle={time:UTCTimestamp;open:number;high:number;low:number;close:number;volume?:number}; type Saved={id:number;name:string;symbol:string;timeframe:string;barType:string;strategy:string;ha:boolean;updated:string};
  type Series={input:'server_bars'|'raw_ticks';bar_type:{kind:'minute'|'second'|'tick'|'volume'|'range';value:number};candle_mode:'standard'|'heikin_ashi'};
  type Dataset={id:string;display_name:string;provider:string;environment:string;instrument:{symbol?:string;name?:string;[key:string]:unknown};coverage:Record<string,unknown>;source_status:string;series:Series[]};
  type Catalog={datasets:Dataset[];warnings:string[]}; type CacheBar={timestamp_ns:string;open:number;high:number;low:number;close:number;volume:number|null}; type CachePage={dataset_id:string;series:Series;source_status:string;offset:number;limit:number;total:number;bars:CacheBar[]};
- type Sweep={id:string;name:string;sweepId:string;datasetViewId?:string}; type StrategyJob={id:string;operation:'validate'|'run'|'rank'|'lua-validate'|'lua-run';sweepId:string;status:'queued'|'running'|'complete'|'failed'|'cancelled';createdAt:string;updatedAt:string;progress?:unknown;result?:unknown;error?:string;metric?:string}; type StrategyCatalog={sweeps:Sweep[];jobs:StrategyJob[]};
- let showTools=false; let showAnalysis=false; let showResultsMenu=false; let chartEl:HTMLDivElement; let chart:IChartApi|undefined; let candleSeries:any; let chartSource=''; let raw:Candle[]=[]; let chartTimestampLabels=new Map<number,string>(); let csvName=''; let csvError=''; let symbol='—'; let timeframe='5 min'; let barType='Time bars'; let strategy='EMA crossover'; let source='Upload CSV'; let saved:Saved[]=[]; let configName='Untitled workspace'; let toast=''; let showSaved=false; let heikin=false;
+ type FeeSchedule={name:string;currency:string;commissionPerContract:number;exchangePerContract:number;clearingPerContract:number;regulatoryPerContract:number;miscPerContract:number}; type FeePreset={id:string;feeSchedule:FeeSchedule}; type Sweep={id:string;name:string;sweepId:string;datasetViewId?:string;nativeStrategy?:string;feeSchedule?:FeeSchedule}; type ScriptStrategy={id:string;name:string;mode:'lua'|'pine';source:string;filename:string;contextSweepId:string;updatedAt:string}; type StrategyJob={id:string;operation:'validate'|'run'|'rank'|'lua-validate'|'lua-run';sweepId:string;status:'queued'|'running'|'complete'|'failed'|'cancelled';createdAt:string;updatedAt:string;progress?:unknown;result?:unknown;error?:string;metric?:string}; type StrategyCatalog={sweeps:Sweep[];jobs:StrategyJob[]};
+ let showTools=false; let showAnalysis=false; let showResultsMenu=false; let chartEl:HTMLDivElement; let chart:IChartApi|undefined; let candleSeries:any; let chartSource=''; let raw:Candle[]=[]; let chartTimestampLabels=new Map<number,string>(); let csvName=''; let csvError=''; let symbol='—'; let timeframe='5 min'; let barType='Time bars'; let strategy='EMA crossover'; let source='Upload CSV'; let saved:Saved[]=[]; let configName='Untitled workspace'; let toast=''; let showSaved=false; let heikin=false; let strategyBuilderView:'new'|'load'='new'; let selectedScriptStrategy:ScriptStrategy|undefined; let pineBusy=false; let pineError=''; let pineOutput=''; let pineLastOperation:'validate'|'run'|''='';
  let toolsDialog: HTMLDialogElement | undefined;
  let analysisDialog: HTMLDialogElement | undefined;
  let providerDialog: HTMLDialogElement | undefined;
@@ -33,20 +32,28 @@
  $: if(historyJobs.length&&!historyJobs.some(x=>x.id===selectedHistoryJobId)) selectedHistoryJobId=historyJobs[0].id;
  $: selectedHistoryJob=historyJobs.find(x=>x.id===selectedHistoryJobId);
  $: selectedSweep=sweeps.find(x=>x.id===strategySweepId);
+	$: feePresetOptions=Array.from(new Map(sweeps.flatMap(x=>x.feeSchedule?[[feeScheduleKey(x.feeSchedule),x.feeSchedule] as const]:[])).entries()).map(([id,feeSchedule])=>({id,feeSchedule}));
+	$: selectedPineFeePreset=selectedScriptStrategy?.mode==='pine'?resolvePineFeePreset(selectedScriptStrategy.contextSweepId):undefined;
  $: searchNeedle=strategySearch.trim().toLocaleLowerCase();
  $: filteredSweeps=searchNeedle?sweeps.filter(x=>`${x.name} ${x.sweepId} ${x.datasetViewId??''}`.toLocaleLowerCase().includes(searchNeedle)):sweeps;
  $: visibleMatches=filteredSweeps.slice(0,100);
  $: visibleSweeps=selectedSweep&&!visibleMatches.some(x=>x.id===selectedSweep.id)?[selectedSweep,...visibleMatches]:visibleMatches;
- $: completedRuns=strategyJobs.filter(x=>x.operation==='run'&&x.status==='complete'&&x.sweepId===selectedSweep?.sweepId).sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt));
+	$: completedRuns=selectedScriptStrategy?[]:strategyJobs.filter(x=>x.operation==='run'&&x.status==='complete'&&x.sweepId===selectedSweep?.sweepId).sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt));
  $: if(completedRuns.length&&!completedRuns.some(x=>x.id===selectedRunJobId)) selectedRunJobId=completedRuns[0].id;
  $: selectedRun=completedRuns.find(x=>x.id===selectedRunJobId)??completedRuns[0];
  $: displayRun=selectedHistoryJob && (selectedHistoryJob.operation==='run'||selectedHistoryJob.operation==='lua-run') && selectedHistoryJob.status==='complete' ? selectedHistoryJob : selectedRun;
  const strategyResultText=(job:StrategyJob)=>{const result=job.result as {output?:unknown}|undefined;return typeof result?.output==='string'?result.output:JSON.stringify(job.result,null,2)};
+	function pineOutputSummary(){if(pineLastOperation==='validate')return 'Pine compiled successfully';try{const result=JSON.parse(pineOutput);const summary=result.summary??{};const parts=[`${result.bars??0} bars`,`${result.tradeCount??0} trades`];if(summary.fees!==undefined)parts.push(`fees ${formatMoney(summary.fees,summary.feeCurrency)}`);if(summary.netProfit!==undefined)parts.push(`realized net ${formatMoney(summary.netProfit,summary.feeCurrency)}`);if(summary.openEntryFees>0&&summary.totalPnlAfterFees!==undefined)parts.push(`incl. open ${formatMoney(summary.totalPnlAfterFees,summary.feeCurrency)}`);if(result.executionMs!=null)parts.push(`${result.executionMs} ms`);return parts.join(' · ')}catch{return pineOutput}}
+	function formatMoney(value:unknown,currency='USD'){const amount=Number(value);if(!Number.isFinite(amount))return String(value);try{return new Intl.NumberFormat(undefined,{style:'currency',currency,maximumFractionDigits:2}).format(amount)}catch{return `${amount.toFixed(2)} ${currency}`}}
+	function feePerContractSide(schedule?:FeeSchedule){return schedule?schedule.commissionPerContract+schedule.exchangePerContract+schedule.clearingPerContract+schedule.regulatoryPerContract+schedule.miscPerContract:0}
+	function feeScheduleKey(schedule:FeeSchedule){return JSON.stringify([schedule.name,schedule.currency,schedule.commissionPerContract,schedule.exchangePerContract,schedule.clearingPerContract,schedule.regulatoryPerContract,schedule.miscPerContract])}
+	function resolvePineFeePreset(contextId:string){const selected=feePresetOptions.find(x=>x.id===contextId);if(selected)return selected;const legacySchedule=sweeps.find(x=>x.id===contextId)?.feeSchedule;return legacySchedule?feePresetOptions.find(x=>x.id===feeScheduleKey(legacySchedule)):undefined}
+	function feePresetLabel(preset:FeePreset){const schedule=preset.feeSchedule;return `${schedule.name} · ${formatMoney(feePerContractSide(schedule),schedule.currency)}/contract/side`}
  const seriesKey=(x:Series)=>`${x.input}:${x.bar_type.kind}:${x.bar_type.value}:${x.candle_mode}`;
  const seriesLabel=(x:Series,value=x.bar_type.value)=>`${x.input==='raw_ticks'?'Raw ticks':'Server bars'} · ${value} ${x.bar_type.kind}${value===1?'':'s'} · ${x.candle_mode==='standard'?'OHLC':'Heikin Ashi'}`;
 	$: activeSeries=selectedDataset?.series.find(x=>seriesKey(x)===cacheSeriesKey);
  const epoch=(v:string):number|null=>{const n=Number(v);if(Number.isFinite(n)&&n>0&&n<1e10)return Math.floor(n);const d=Date.parse(v);return Number.isNaN(d)?null:Math.floor(d/1000)};
- $: candles=source==='Live engine'?liveBars.map((b,i)=>({time:i as UTCTimestamp,open:b.open,high:b.high,low:b.low,close:b.close})):source==='Provider snapshot'?providerBars.map((b,i)=>({time:i as UTCTimestamp,open:b.open,high:b.high,low:b.low,close:b.close})):heikin?raw.reduce<Candle[]>((out,c)=>{const close=(c.open+c.high+c.low+c.close)/4;const previous=out[out.length-1];const open=previous?(previous.open+previous.close)/2:(c.open+c.close)/2;out.push({time:c.time,open,close,high:Math.max(c.high,open,close),low:Math.min(c.low,open,close)});return out},[]):raw;
+ $: candles=source==='Live engine'?liveBars.map((b,i)=>({time:i as UTCTimestamp,open:b.open,high:b.high,low:b.low,close:b.close,volume:b.volume})):source==='Provider snapshot'?providerBars.map((b,i)=>({time:i as UTCTimestamp,open:b.open,high:b.high,low:b.low,close:b.close,volume:b.volume})):heikin?raw.reduce<Candle[]>((out,c)=>{const close=(c.open+c.high+c.low+c.close)/4;const previous=out[out.length-1];const open=previous?(previous.open+previous.close)/2:(c.open+c.close)/2;out.push({time:c.time,open,close,high:Math.max(c.high,open,close),low:Math.min(c.low,open,close),volume:c.volume});return out},[]):raw;
  $: liveStale=!liveUpdatedAt||liveNow-liveUpdatedAt>15_000;
  function nsLabel(value:string){const ns=BigInt(value);if(ns<0n)return value;const seconds=ns/1_000_000_000n;if(seconds>8_640_000_000_000n)return value;return new Date(Number(seconds)*1000).toISOString().slice(0,19)+'.'+String(ns%1_000_000_000n).padStart(9,'0')+'Z'}
  function showProviderSnapshot(event:CustomEvent<ProviderSnapshot>){if(source!=='Provider snapshot')return;const snap=event.detail;providerBars=providerSnapshotBars(snap.bars);const labels=new Map<number,string>();providerBars.forEach((b,i)=>labels.set(i,nsLabel(b.ts_ns)));chartTimestampLabels=labels;providerError='';providerStatus='connected';providerMeta=`${snap.broker_source} · ${snap.fidelity} · freshness unknown${snap.observed_at?` · observed ${snap.observed_at}`:''} · latest ns ${snap.latest_bar_ts_ns??providerBars.at(-1)?.ts_ns??'not reported'}`;symbol=snap.contract;timeframe=`${snap.bar_value} ${snap.bar_kind} · provider stream`;barType=`Provider ${snap.bar_kind} bars`}
@@ -57,13 +64,60 @@
  function sourceChanged(){if(source!=='Stored cache')catalogRequest++;if(source!=='Provider snapshot')closeProviderDialog();if(source==='Live engine')chooseLive();else if(source==='Stored cache')void selectCacheSource();else if(source==='Provider snapshot'){invalidateLive();cacheRequest++;raw=[];liveBars=[];providerBars=[];providerError='';providerStatus='ended';openProviderDialog()}else{invalidateLive();cacheRequest++;cacheLoading=false;raw=[];liveBars=[];cacheError='';cacheStatus='';restoredWithoutData=false}}
  function openProviderDialog(){if(providerDialog&&!providerDialog.open)providerDialog.showModal()}
  function closeProviderDialog(){if(providerDialog?.open)providerDialog.close()}
- function ingest(file:File){chartTimestampLabels=new Map();cacheRequest++;cacheLoading=false;restoredWithoutData=false;source='Upload CSV';cacheStatus='';cacheError='';csvError='';csvName=file.name;Papa.parse<Record<string,string>>(file,{header:true,skipEmptyLines:true,complete:({data,meta})=>{const hs=meta.fields??[];const col=(names:string[])=>hs.find(x=>names.includes(x.trim().toLowerCase()));const t=col(['time','timestamp','datetime','date']),o=col(['open']),h=col(['high']),l=col(['low']),c=col(['close']);if(!t||!o||!h||!l||!c){csvError='CSV needs timestamp/date plus open, high, low and close columns.';raw=[];return}const rows=new Map<number,Candle>();let duplicates=0;for(const r of data){const time=epoch(r[t]??''),open=Number(r[o]),high=Number(r[h]),low=Number(r[l]),close=Number(r[c]);if(time===null||![open,high,low,close].every(Number.isFinite)||high<low)continue;if(rows.has(time)){duplicates++;continue}rows.set(time,{time:time as UTCTimestamp,open,high,low,close})}raw=[...rows.values()].sort((a,b)=>Number(a.time)-Number(b.time));if(duplicates){raw=[];csvError=`${duplicates} CSV row${duplicates===1?'':'s'} share a chart timestamp. The chart requires unique second-level timestamps, so this file was not charted.`}else if(!raw.length)csvError='No valid OHLC rows found in this file.';else symbol=file.name.replace(/\.[^.]+$/,'').toUpperCase()},error:e=>csvError=e.message})}
+ function ingest(file:File){chartTimestampLabels=new Map();cacheRequest++;cacheLoading=false;restoredWithoutData=false;source='Upload CSV';cacheStatus='';cacheError='';csvError='';csvName=file.name;Papa.parse<Record<string,string>>(file,{header:true,skipEmptyLines:true,complete:({data,meta})=>{const hs=meta.fields??[];const col=(names:string[])=>hs.find(x=>names.includes(x.trim().toLowerCase()));const t=col(['time','timestamp','datetime','date']),o=col(['open']),h=col(['high']),l=col(['low']),c=col(['close']),v=col(['volume','vol']);if(!t||!o||!h||!l||!c){csvError='CSV needs timestamp/date plus open, high, low and close columns.';raw=[];return}const rows=new Map<number,Candle>();let duplicates=0;for(const r of data){const time=epoch(r[t]??''),open=Number(r[o]),high=Number(r[h]),low=Number(r[l]),close=Number(r[c]),volume=v?Number(r[v]):undefined;if(time===null||![open,high,low,close].every(Number.isFinite)||high<low)continue;if(rows.has(time)){duplicates++;continue}rows.set(time,{time:time as UTCTimestamp,open,high,low,close,volume:volume!==undefined&&Number.isFinite(volume)?volume:undefined})}raw=[...rows.values()].sort((a,b)=>Number(a.time)-Number(b.time));if(duplicates){raw=[];csvError=`${duplicates} CSV row${duplicates===1?'':'s'} share a chart timestamp. The chart requires unique second-level timestamps, so this file was not charted.`}else if(!raw.length)csvError='No valid OHLC rows found in this file.';else symbol=file.name.replace(/\.[^.]+$/,'').toUpperCase()},error:e=>csvError=e.message})}
  async function readJson<T>(response:Response):Promise<T>{const body=await response.text();let parsed:unknown;try{parsed=JSON.parse(body)}catch{throw new Error('The chart cache bridge returned invalid JSON.')}if(!response.ok){const message=(parsed as {error?:unknown})?.error;throw new Error(typeof message==='string'?message:`Chart cache request failed (${response.status}).`)}return parsed as T}
  async function readStrategyJson<T>(response:Response):Promise<T>{const body=await response.text();let parsed:unknown;try{parsed=JSON.parse(body)}catch{throw new Error('The local strategy API returned invalid JSON.')}if(!response.ok){const message=(parsed as {error?:unknown})?.error;throw new Error(typeof message==='string'?message:`Strategy request failed (${response.status}).`)}return parsed as T}
- async function refreshStrategy(){strategyLoading=true;try{const result=await readStrategyJson<StrategyCatalog>(await fetch('/api/strategy',{cache:'no-store'}));sweeps=result.sweeps??[];strategyJobs=result.jobs??[];if(!sweeps.some(x=>x.id===strategySweepId))strategySweepId=sweeps[0]?.id??'';strategyError=''}catch(e){strategyError=e instanceof Error?e.message:'Unable to read native sweep specs.'}finally{strategyLoading=false}}
+ async function refreshStrategy(){strategyLoading=true;try{const result=await readStrategyJson<StrategyCatalog>(await fetch('/api/strategy',{cache:'no-store'}));sweeps=result.sweeps??[];strategyJobs=result.jobs??[];if(!sweeps.some(x=>x.id===strategySweepId))strategySweepId='';strategyError=''}catch(e){strategyError=e instanceof Error?e.message:'Unable to read native sweep specs.'}finally{strategyLoading=false}}
  async function submitStrategy(operation:'validate'|'run'|'rank'){strategyActionError='';if(!strategySweepId){strategyActionError='Select an existing native sweep spec first.';return}const source=selectedRun;if(operation==='rank'&&!source){strategyActionError='Ranking requires a completed replay from this sweep.';return}strategyBusy=true;try{const body={operation,sweepId:strategySweepId,...(operation==='rank'?{sourceJobId:source!.id,metric:strategyMetric}:{})};const job=await readStrategyJson<StrategyJob>(await fetch('/api/strategy',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}));strategyJobs=[job,...strategyJobs.filter(x=>x.id!==job.id)]}catch(e){strategyActionError=e instanceof Error?e.message:'Unable to submit native strategy job.'}finally{strategyBusy=false}}
  async function pollStrategy(){const current=activeJob;if(!current||strategyPollBusy)return;strategyPollBusy=true;try{const job=await readStrategyJson<StrategyJob>(await fetch(`/api/strategy/jobs/${encodeURIComponent(current.id)}`,{cache:'no-store'}));strategyJobs=[job,...strategyJobs.filter(x=>x.id!==job.id)]}catch(e){strategyActionError=e instanceof Error?e.message:'Unable to read strategy job status.'}finally{strategyPollBusy=false}}
  async function cancelStrategy(){const current=activeJob;if(!current)return;strategyBusy=true;strategyActionError='';try{const job=await readStrategyJson<StrategyJob>(await fetch(`/api/strategy/jobs/${encodeURIComponent(current.id)}`,{method:'DELETE'}));strategyJobs=[job,...strategyJobs.filter(x=>x.id!==job.id)]}catch(e){strategyActionError=e instanceof Error?e.message:'Unable to cancel strategy job.'}finally{strategyBusy=false}}
+	async function submitLua(operation:'lua-validate'|'lua-run'){
+		strategyActionError='';const selected=selectedScriptStrategy;
+		if(!selected||selected.mode!=='lua'){strategyActionError='Select a saved Lua strategy first.';return}
+		if(!selected.contextSweepId){strategyActionError='Choose a Native replay preset as the Lua data and account context.';return}
+		strategyBusy=true;
+		try{const job=await readStrategyJson<StrategyJob>(await fetch('/api/strategy/lua',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({operation,sweepId:selected.contextSweepId,luaSource:selected.source})}));strategyJobs=[job,...strategyJobs.filter(x=>x.id!==job.id)]}
+		catch(e){strategyActionError=e instanceof Error?e.message:'Unable to submit Lua replay.'}
+		finally{strategyBusy=false}
+	}
+	function selectedPineBars(){
+		if(!candles.length)throw new Error('Load chart bars before running Pine.');
+		if(candles.length>50000)throw new Error('Pine runs are limited to 50,000 chart bars.');
+		let lastTime=-Infinity;
+		const time=candles.map((bar)=>{
+			const label=chartTimestampLabels.get(Number(bar.time));
+			const value=label?Date.parse(label):Number(bar.time)*1000;
+			if(!Number.isSafeInteger(value)||value<=lastTime)throw new Error('Pine needs unique, increasing bar timestamps at millisecond precision. Select a time-based series or data with millisecond-separated bars.');
+			lastTime=value;return value;
+		});
+		return {open:candles.map(x=>x.open),high:candles.map(x=>x.high),low:candles.map(x=>x.low),close:candles.map(x=>x.close),volume:candles.map(x=>Number.isFinite(x.volume)?x.volume!:Number.NaN),time};
+	}
+	async function runPine(operation:'validate'|'run'){
+		const selected=selectedScriptStrategy;
+		if(!selected||selected.mode!=='pine'){pineError='Select a saved Pine strategy first.';return}
+		if(operation==='run'&&!selectedPineFeePreset){pineError='Choose a fee schedule preset before running Pine.';return}
+		pineError='';pineOutput='';pineLastOperation=operation;pineBusy=true;
+		let worker:Worker|undefined;let timeout=0;
+		try{
+			const bars=operation==='run'?selectedPineBars():undefined;
+			const feeSchedule=operation==='run'?selectedPineFeePreset?.feeSchedule??null:null;
+			worker=new Worker('/pinewasm/strategy-worker.js',{type:'module'});
+			const result=await new Promise<any>((resolve,reject)=>{
+				timeout=window.setTimeout(()=>{worker?.terminate();reject(new Error('PineWASM exceeded the 30 second worker limit and was stopped.'))},30000);
+				worker!.onmessage=(event:MessageEvent)=>resolve(event.data);
+				worker!.onerror=(event:ErrorEvent)=>reject(new Error(event.message||'PineWASM worker failed to load.'));
+				worker!.postMessage({operation,source:selected.source,bars,feeSchedule});
+			});
+			if(!result?.ok){pineError=result?.error||'Pine compilation failed.';const details={diagnostics:result?.diagnostics,runtimeErrors:result?.runtimeErrors};if(details.diagnostics?.length||details.runtimeErrors?.length)pineOutput=JSON.stringify(details,(_key,value)=>typeof value==='bigint'?value.toString():value,2);return}
+			pineOutput=JSON.stringify(result,(_key,value)=>typeof value==='bigint'?value.toString():value,2);
+		}catch(e){pineError=e instanceof Error?e.message:'Unable to run PineWASM strategy.'}
+		finally{window.clearTimeout(timeout);worker?.terminate();pineBusy=false}
+	}
+	async function openTools(view:'new'|'load'='new'){strategyBuilderView=view;showTools=true;await tick();if(toolsDialog&&!toolsDialog.open)toolsDialog.showModal()}
+	function chooseNativeStrategy(sweep:Sweep){selectedScriptStrategy=undefined;pineError='';pineOutput='';strategySweepId=sweep.id;closeTools()}
+	function chooseScriptStrategy(script:ScriptStrategy){selectedScriptStrategy=script;pineError='';pineOutput='';if(script.mode==='lua')strategySweepId=script.contextSweepId;closeTools()}
+	async function useCreatedNativeStrategy(sweep:Sweep){await refreshStrategy();selectedScriptStrategy=undefined;strategySweepId=sweep.id;pineError='';pineOutput='';closeTools()}
+	function setScriptContext(contextId:string){if(selectedScriptStrategy){const selected=selectedScriptStrategy;const updated={...selected,contextSweepId:contextId};selectedScriptStrategy=updated;try{const key='midas.strategy-scripts.v1';const stored=JSON.parse(localStorage.getItem(key)||'[]');if(Array.isArray(stored))localStorage.setItem(key,JSON.stringify(stored.map((item)=>item?.id===selected.id?updated:item)))}catch{/* The current selection remains usable even when browser storage is unavailable. */}}}
 	async function discoverCache(){const requestId=++catalogRequest;catalogError='';try{const response=await fetchStoredCachePage(fetch,'/api/chart-cache',()=>requestId===catalogRequest);if(requestId!==catalogRequest||!response)return;const result=await readJson<Catalog>(response);if(requestId!==catalogRequest)return;catalog=result.datasets??[];catalogWarnings=result.warnings??[];if(!catalog.some(d=>d.id===cacheDatasetId)){cacheDatasetId=catalog[0]?.id??''}syncSeries(cacheDatasetId)}catch(e){if(requestId===catalogRequest){catalog=[];catalogError=e instanceof Error?e.message:'Unable to read stored chart datasets.'}}}
 	function syncSeries(datasetId=cacheDatasetId){const d=catalog.find(x=>x.id===datasetId);if(!d){cacheSeriesKey='';return}if(!d.series.some(x=>seriesKey(x)===cacheSeriesKey))cacheSeriesKey=d.series[0]?seriesKey(d.series[0]):''}
 	function datasetChanged(event:Event){const datasetId=(event.currentTarget as HTMLSelectElement).value;cacheDatasetId=datasetId;syncSeries(datasetId);const selected=catalog.find(x=>x.id===datasetId)?.series.find(x=>seriesKey(x)===cacheSeriesKey);if(selected)rawBarValue=selected.bar_type.value;void loadCache(datasetId,cacheSeriesKey)}
@@ -71,11 +125,10 @@
 	function rawValueChanged(event:Event){const value=Number((event.currentTarget as HTMLInputElement).value);rawBarValue=value;void loadCache(cacheDatasetId,cacheSeriesKey,value)}
  async function selectCacheSource(){invalidateLive();const requestId=++cacheRequest;raw=[];cacheError='';cacheStatus='';restoredWithoutData=false;await discoverCache();if(requestId===cacheRequest&&source==='Stored cache'&&cacheDatasetId)await loadCache()}
 	async function loadCache(datasetId=cacheDatasetId,selectedSeriesKey=cacheSeriesKey,rawValue=rawBarValue){const requestId=++cacheRequest;const d=catalog.find(x=>x.id===datasetId),s=d?.series.find(x=>seriesKey(x)===selectedSeriesKey);if(!d||!s){raw=[];cacheLoading=false;return}const requestedValue=s.input==='raw_ticks'?rawValue:s.bar_type.value;if(!Number.isInteger(requestedValue)||requestedValue<1||requestedValue>1_000_000){raw=[];cacheError='Raw bar value must be a whole number from 1 to 1,000,000.';cacheLoading=false;return}restoredWithoutData=false;source='Stored cache';cacheLoading=true;cacheError='';csvError='';csvName='';cacheStatus='';raw=[];cachePageCount=0;cacheTotal=0;try{const kind=s.bar_type.kind;const params=new URLSearchParams({input:s.input==='raw_ticks'?'raw-ticks':'server-bars',bar_kind:kind,bar_value:String(requestedValue),chart_mode:s.candle_mode==='standard'?'ohlc':'heikin-ashi',offset:'0',limit:'5000'});let offset=0;const bars:Candle[]=[];const timestampLabels=new Map<number,string>();let lastTimestampNs:bigint|undefined;let expectedTotal:number|undefined;const maxBars=50_000;while(expectedTotal===undefined||offset<expectedTotal){params.set('offset',String(offset));const url=`/api/chart-cache/${encodeURIComponent(d.id)}?${params}`;const response=await fetchStoredCachePage(fetch,url,()=>requestId===cacheRequest);if(requestId!==cacheRequest)return;if(!response) return;const body=await response.text();let page:CachePage;try{page=JSON.parse(body) as CachePage}catch{throw new Error('The chart cache bridge returned invalid JSON.')}if(!response.ok){const message=(page as unknown as {error?:unknown}).error;throw new Error(typeof message==='string'?message:`Chart cache request failed (${response.status}).`)}const responseSeries=page.series;const matchesRequestedSeries=responseSeries?.input===s.input&&responseSeries.bar_type.kind===kind&&responseSeries.bar_type.value===requestedValue&&responseSeries.candle_mode===s.candle_mode;if(page.dataset_id!==d.id||page.source_status!==(s.input==='raw_ticks'?'stored_raw_ticks':'stored_cache')||!matchesRequestedSeries)throw new Error('The response did not confirm the selected stored-cache dataset provenance and requested series.');if(page.total<0||page.bars.length>5000)throw new Error('The chart cache page contains invalid pagination metadata.');if(expectedTotal===undefined){expectedTotal=page.total;if(expectedTotal>maxBars)throw new Error(`This series contains ${expectedTotal.toLocaleString()} bars. Automatic chart loading is limited to ${maxBars.toLocaleString()} bars; choose a smaller series when one is available.`)}if(page.total!==expectedTotal||page.offset!==offset||!page.bars.length&&offset<expectedTotal)throw new Error('The chart cache returned inconsistent pages.');
- for(let i=0;i<page.bars.length;i++){const rawNs=page.bars[i].timestamp_ns;if(typeof rawNs!=='string'||! /^-?\d+$/.test(rawNs))throw new Error('The chart cache returned a timestamp without the exact string contract.');const ns=BigInt(rawNs);const seconds=ns/1_000_000_000n;if(ns<0n||seconds>BigInt(Number.MAX_SAFE_INTEGER)||seconds<BigInt(Number.MIN_SAFE_INTEGER))throw new Error('A stored timestamp is outside the chart’s supported UTC range.');if(lastTimestampNs!==undefined&&ns<lastTimestampNs)throw new Error('Stored bars are not in timestamp order.');lastTimestampNs=ns;const index=bars.length;const {open,high,low,close}=page.bars[i];if(![open,high,low,close].every(Number.isFinite)||high<low)throw new Error('A stored bar contains invalid OHLC values.');const iso=new Date(Number(seconds)*1000).toISOString().slice(0,19)+'.'+String(ns%1_000_000_000n).padStart(9,'0')+'Z';timestampLabels.set(index,iso);bars.push({time:index as UTCTimestamp,open,high,low,close})}offset+=page.bars.length;cachePageCount++;cacheTotal=expectedTotal}
+ for(let i=0;i<page.bars.length;i++){const rawNs=page.bars[i].timestamp_ns;if(typeof rawNs!=='string'||! /^-?\d+$/.test(rawNs))throw new Error('The chart cache returned a timestamp without the exact string contract.');const ns=BigInt(rawNs);const seconds=ns/1_000_000_000n;if(ns<0n||seconds>BigInt(Number.MAX_SAFE_INTEGER)||seconds<BigInt(Number.MIN_SAFE_INTEGER))throw new Error('A stored timestamp is outside the chart’s supported UTC range.');if(lastTimestampNs!==undefined&&ns<lastTimestampNs)throw new Error('Stored bars are not in timestamp order.');lastTimestampNs=ns;const index=bars.length;const {open,high,low,close,volume}=page.bars[i];if(![open,high,low,close].every(Number.isFinite)||high<low)throw new Error('A stored bar contains invalid OHLC values.');const iso=new Date(Number(seconds)*1000).toISOString().slice(0,19)+'.'+String(ns%1_000_000_000n).padStart(9,'0')+'Z';timestampLabels.set(index,iso);bars.push({time:index as UTCTimestamp,open,high,low,close,volume:typeof volume==='number'&&Number.isFinite(volume)?volume:undefined})}offset+=page.bars.length;cachePageCount++;cacheTotal=expectedTotal}
  if(requestId!==cacheRequest)return;chartTimestampLabels=timestampLabels;raw=bars;symbol=d.instrument.symbol??d.display_name;timeframe=`${s.input==='raw_ticks'?'Raw ticks':'Server bars'} · ${requestedValue} ${kind}${requestedValue===1?'':'s'} · ${s.candle_mode==='standard'?'OHLC':'Heikin Ashi'}`;barType=`${kind} bars`;heikin=false;cacheStatus=`${s.input==='raw_ticks'?'Stored raw ticks':'Stored server bars'} · ${d.provider} ${d.environment} · ${cachePageCount} page${cachePageCount===1?'':'s'} · ${bars.length.toLocaleString()} of ${cacheTotal.toLocaleString()} bars · equal spacing by bar sequence; labels show original UTC timestamp`;if(!bars.length)cacheStatus+=' · no bars in this series'}catch(e){if(requestId===cacheRequest){raw=[];cacheError=e instanceof Error?e.message:'Unable to load stored bars.'}}finally{if(requestId===cacheRequest)cacheLoading=false}}
  function draw(){if(!chartEl)return;if(!candles.length){chart?.remove();chart=undefined;candleSeries=undefined;chartSource='';return;}if(chart&&chartSource===source&&candleSeries){candleSeries.setData(candles);return;}chart?.remove();chart=undefined;candleSeries=undefined;chartSource=source;const stored=(source==='Stored cache'||source==='Live engine'||source==='Provider snapshot')&&chartTimestampLabels.size>0;const labels=[...chartTimestampLabels.values()];const years=new Set(labels.map(label=>label.slice(0,4)));const minuteCounts=new Map<string,number>();for(const label of labels){const minute=label.slice(0,16);minuteCounts.set(minute,(minuteCounts.get(minute)??0)+1)}const showYear=years.size>1;const showSeconds=labels.some(label=>label.slice(17,19)!=='00'||label.slice(20,29)!=='000000000')||[...minuteCounts.values()].some(count=>count>1);const axisTimeLabel=(label:string)=>`${showYear?label.slice(0,10):label.slice(5,10)} ${label.slice(11,16)}${showSeconds?`:${label.slice(17,19)}`:''}`;const behavior=new (defaultHorzScaleBehavior())();chart=createChartEx(chartEl,behavior,({autoSize:true,layout:{background:{type:ColorType.Solid,color:'#f8f6f0'},textColor:'#817b6f',fontFamily:'Inter, sans-serif'},grid:{vertLines:{color:'#efede6'},horzLines:{color:'#efede6'}},rightPriceScale:{borderColor:'#e5e1d7'},timeScale:{borderColor:'#e5e1d7',timeVisible:true,tickMarkFormatter:(time:any)=>{if(!stored)return null;const exact=chartTimestampLabels.get(Number(time));return exact?axisTimeLabel(exact):String(time)}},localization:{timeFormatter:(time:any)=>stored?(chartTimestampLabels.get(Number(time))??String(time)):new Date(Number(time)*1000).toISOString()},crosshair:{vertLine:{color:'#bf984b',labelBackgroundColor:'#836629'},horzLine:{color:'#bf984b',labelBackgroundColor:'#836629'}}} as any)) as IChartApi;candleSeries=chart.addSeries(CandlestickSeries,{upColor:'#648471',downColor:'#bc7461',borderUpColor:'#648471',borderDownColor:'#bc7461',wickUpColor:'#648471',wickDownColor:'#bc7461'});candleSeries.setData(candles);chart.timeScale().fitContent()}
  function loadFile(e:Event){const f=(e.currentTarget as HTMLInputElement).files?.[0];if(f)ingest(f)}
- async function openTools(){showTools=true;await tick();if(toolsDialog&&!toolsDialog.open)toolsDialog.showModal()}
  function closeTools(){if(toolsDialog?.open)toolsDialog.close();showTools=false}
  async function openAnalysis(){showAnalysis=true;await tick();if(analysisDialog&&!analysisDialog.open)analysisDialog.showModal()}
  function closeAnalysis(){if(analysisDialog?.open)analysisDialog.close();showAnalysis=false}
@@ -180,18 +233,37 @@
 		<section class="panel setup strategy-dock" aria-label="Strategy">
 		<header class="dock-header">
 				<div class="dock-title"><div class="kicker">OFFLINE REPLAY</div><h2>Strategy</h2></div>
-				<button class="btn secondary dock-editor" type="button" aria-label="Open sweep and script editors" title="Open sweep and script editors" onclick={openTools}><SlidersHorizontal size={14}/><span>Sweep and script editors</span></button>
+				<div class="dock-actions"><button class="btn secondary dock-editor" type="button" onclick={() => openTools('new')}><Plus size={13}/><span>New</span></button><button class="btn secondary dock-editor" type="button" onclick={() => openTools('load')}><FolderOpen size={13}/><span>Load</span></button></div>
 		</header>
 		<div class="dock-body">
+			{#if selectedScriptStrategy}
+				<div class="strategy-controls script-controls">
+					<div class="script-summary"><strong>{selectedScriptStrategy.name}</strong><small>{selectedScriptStrategy.mode === 'lua' ? 'Lua · native replay' : 'Pine · WebAssembly'}</small></div>
+					{#if selectedScriptStrategy.mode === 'lua'}
+						<select class="strategy-spec" value={selectedScriptStrategy.contextSweepId} aria-label="Lua replay data preset" disabled={strategyLoading || !!activeJob} onchange={(event) => setScriptContext((event.currentTarget as HTMLSelectElement).value)}>
+							<option value="">Choose replay preset</option>{#each sweeps as item (item.id)}<option value={item.id}>{item.name} · {item.sweepId}</option>{/each}
+						</select>
+						{:else}
+							<select class="strategy-spec" value={selectedPineFeePreset?.id ?? ''} aria-label="Pine commission fee preset" disabled={strategyLoading || !!activeJob} onchange={(event) => setScriptContext((event.currentTarget as HTMLSelectElement).value)}>
+								<option value="">Choose fee schedule preset</option>{#each feePresetOptions as item (item.id)}<option value={item.id}>{feePresetLabel(item)}</option>{/each}
+							</select>
+						{/if}
+						<div class="strategy-actions"><button class="btn secondary" type="button" onclick={() => selectedScriptStrategy?.mode === 'lua' ? submitLua('lua-validate') : runPine('validate')} disabled={strategyBusy || pineBusy || !!activeJob}><Activity size={14}/>{selectedScriptStrategy.mode === 'lua' ? 'Validate' : 'Compile'}</button><button class="btn primary" type="button" onclick={() => selectedScriptStrategy?.mode === 'lua' ? submitLua('lua-run') : runPine('run')} disabled={strategyBusy || pineBusy || !!activeJob || (selectedScriptStrategy.mode === 'lua' ? !selectedScriptStrategy.contextSweepId : !candles.length || !selectedPineFeePreset)}><Play size={14} fill="currentColor"/>{selectedScriptStrategy.mode === 'lua' ? 'Run replay' : 'Run WASM'}</button></div>
+				</div>
+					<div class="dock-context">{selectedScriptStrategy.filename}{#if selectedScriptStrategy.mode === 'pine'} · Chart bars {candles.length.toLocaleString()} · {selectedPineFeePreset ? `Fees: ${feePresetLabel(selectedPineFeePreset)}` : 'Choose a fee preset'}{/if} · <button class="inline-link" type="button" onclick={() => openTools('load')}>Change strategy</button>{pineError ? ` · ${pineError}` : pineOutput ? ` · ${pineOutputSummary()}` : ''}</div>
+			{:else if strategySweepId}
 				<div class="strategy-controls">
 					<input class="strategy-search" type="search" bind:value={strategySearch} placeholder="Search specs…" aria-label="Search native sweep specs" disabled={strategyLoading || !sweeps.length || !!activeJob}/>
-					<select class="strategy-spec" bind:value={strategySweepId} aria-label="Existing native sweep spec" disabled={strategyLoading || !sweeps.length || !!activeJob}>
+					<select class="strategy-spec" bind:value={strategySweepId} aria-label="Existing native sweep spec" disabled={strategyLoading || !sweeps.length || !!activeJob} onchange={() => { selectedScriptStrategy = undefined; }}>
 						<option value="">{strategyLoading ? 'Loading native specs…' : searchNeedle && !filteredSweeps.length ? 'No matching specs' : sweeps.length ? 'Select a native sweep spec' : 'No supported native specs found'}</option>
-						{#each visibleSweeps as item (item.id)}<option value={item.id}>{item.name} · {item.sweepId}{item.id === strategySweepId && !filteredSweeps.some(x => x.id === item.id) && searchNeedle ? ' · current selection' : ''}</option>{/each}
+						{#each visibleSweeps as item (item.id)}<option value={item.id}>{item.name} · {item.nativeStrategy ?? 'Native'} · {item.sweepId}{item.id === strategySweepId && !filteredSweeps.some(x => x.id === item.id) && searchNeedle ? ' · current selection' : ''}</option>{/each}
 					</select>
 					<div class="strategy-actions"><button class="btn secondary" type="button" onclick={() => submitStrategy('validate')} disabled={strategyBusy || !!activeJob || !strategySweepId}><Activity size={14}/>Validate</button><button class="btn primary" type="button" onclick={() => submitStrategy('run')} disabled={strategyBusy || !!activeJob || !strategySweepId}><Play size={14} fill="currentColor"/>Run replay</button></div>
 				</div>
 				{#if !activeJob && searchNeedle}<div class="dock-context">{filteredSweeps.length.toLocaleString()} matching specs{filteredSweeps.length > 100 ? ' · showing first 100' : ''}{selectedSweep ? ` · Selected: ${selectedSweep.name}` : ''}</div>{:else if !activeJob && selectedSweep}<div class="dock-context">{selectedSweep.name} · dataset view {selectedSweep.datasetViewId ?? 'not reported'} · runs use the spec’s configured dataset.</div>{/if}
+			{:else}
+				<div class="strategy-empty-state"><p>Start with <strong>New</strong> to build a Native, Lua, or Pine strategy. Choose <strong>Load</strong> for saved scripts or existing native replay specs.</p><small>{strategyLoading ? 'Loading strategy catalog…' : sweeps.length ? `${sweeps.length.toLocaleString()} native replay specs available under Load` : 'No native replay specs found'}</small></div>
+			{/if}
 				{#if activeJob}<div class="dock-progress"><div class="dock-progress-head"><b>{activeJob.operation === 'run' || activeJob.operation === 'lua-run' ? 'Replay' : activeJob.operation === 'validate' || activeJob.operation === 'lua-validate' ? 'Validation' : 'Ranking'} {activeJob.status}</b><button class="btn danger" type="button" onclick={cancelStrategy} disabled={strategyBusy}>Cancel</button></div><ReplayJobProgress compact progress={activeJob.progress} jobStatus={activeJob.status} jobError={activeJob.error}/></div>{/if}
 				{#if strategyError || strategyActionError}<small class="error dock-error">{strategyActionError || strategyError}</small>{/if}
 		</div>
@@ -212,6 +284,7 @@
 				{:else}
 					<div class="empty-panel">Completed runs for the selected strategy will appear here.</div>
 				{/if}
+				{#if selectedScriptStrategy?.mode === 'pine' && (pineOutput || pineError)}<section class="pine-result-panel"><div class="kicker">PINE · WEBASSEMBLY</div>{#if pineError}<p class="error">{pineError}</p>{/if}{#if pineOutput}<pre>{pineOutput}</pre>{/if}</section>{/if}
 				{#if strategyActionError}<small class="error">{strategyActionError}</small>{/if}
 				{#if activeJob}<div class="side-job"><span>{activeJob.operation === 'run' || activeJob.operation === 'lua-run' ? 'Replay' : activeJob.operation === 'validate' || activeJob.operation === 'lua-validate' ? 'Validation' : 'Ranking'}</span><b>{activeJob.status}</b></div>{/if}
 				<button class="btn secondary side-action" type="button" onclick={openAnalysis} disabled={!displayRun && !historyJobs.length}><BarChart3 size={14}/>Job history and analysis{#if historyJobs.length}<span class="count">{historyJobs.length}</span>{/if}</button>
@@ -226,8 +299,8 @@
 	</dialog>
 	{#if showTools}
 			<dialog bind:this={toolsDialog} class="modal-card" aria-labelledby="tools-title" onclose={() => showTools = false}>
-				<header class="modal-head"><div><div class="kicker">ADVANCED CONFIGURATION</div><h2 id="tools-title">Sweep and script editors</h2></div><button class="icon modal-close" type="button" aria-label="Close editor" onclick={closeTools}>×</button></header>
-				<div class="modal-body"><div id="sweep-editor"><StrategySweepEditor {sweeps} onCreated={(created)=>{void refreshStrategy().then(()=>{strategySweepId=created.id})}}/></div><LuaPrototype sweepId={strategySweepId}/><div class="save-row"><input aria-label="Workspace name" bind:value={configName}/><button class="btn secondary" onclick={save}><Bookmark size={14}/> Save workspace</button></div></div>
+				<header class="modal-head"><div><div class="kicker">STRATEGY WORKSPACE</div><h2 id="tools-title">Strategy builder</h2></div><button class="icon modal-close" type="button" aria-label="Close strategy builder" onclick={closeTools}>×</button></header>
+				<div class="modal-body"><StrategyBuilder view={strategyBuilderView} {sweeps} onNativeCreated={(created)=>void useCreatedNativeStrategy(created)} onNativeSelected={chooseNativeStrategy} onScriptSelected={chooseScriptStrategy}/><div class="save-row"><input aria-label="Workspace name" bind:value={configName}/><button class="btn secondary" onclick={save}><Bookmark size={14}/> Save workspace</button></div></div>
 			</dialog>
 	{/if}
 	{#if showAnalysis}
@@ -317,20 +390,34 @@
 .side-action { width: 100%; min-height: 34px; }
 .results-sidebar-body > .side-action:last-child { margin-top: auto; }
 .results-sidebar-body > .empty-panel { flex: 0 0 auto; }
+.pine-result-panel { min-height: 0; overflow: hidden; border: 1px solid #e7e2d8; border-radius: 9px; background: #fbfaf7; padding: 9px; }
+.pine-result-panel pre { max-height: 34vh; overflow: auto; margin: 7px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; color: #615e54; font: 9px/1.45 ui-monospace, monospace; }
+.pine-result-panel p { margin: 6px 0 0; font-size: 10px; }
 .side-job { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 9px 10px; border: 1px solid #ece9e0; border-radius: 8px; color: #827a66; font-size: 10px; text-transform: capitalize; }
 .side-job b { color: #55725e; }
 .setup { min-width: 0; }
 .strategy-dock { display: flex; flex-direction: column; gap: 4px; overflow: hidden; padding: 7px 12px; }
-.dock-header { min-height: 30px; flex: 0 0 auto; display: grid; grid-template-columns: minmax(120px, 1fr) minmax(120px, 1fr); align-items: center; gap: 10px; }
+.dock-header { min-height: 30px; flex: 0 0 auto; display: grid; grid-template-columns: minmax(120px, 1fr) auto; align-items: center; gap: 10px; }
 .dock-title h2 { margin: 0; color: #393a32; font: 700 14px Manrope, sans-serif; }
 .dock-title .kicker { font-size: 8px; }
 .dock-editor { justify-self: end; min-height: 28px; padding: 0 8px; font-size: 10px; }
+.dock-actions { display: flex; align-items: center; justify-content: flex-end; gap: 5px; }
 .dock-body { min-height: 0; flex: 1 1 auto; display: flex; flex-direction: column; justify-content: center; gap: 4px; overflow: hidden; }
+.strategy-empty-state { display: flex; min-width: 0; flex-direction: column; gap: 4px; color: #8e887b; }
+.strategy-empty-state p { margin: 0; font-size: 10px; line-height: 1.35; }
+.strategy-empty-state strong { color: #5e705b; }
+.strategy-empty-state small { font-size: 9px; }
 .strategy-controls { min-height: 32px; display: grid; grid-template-columns: minmax(150px, .8fr) minmax(220px, 1.5fr) auto; align-items: center; gap: 8px; }
 .strategy-search, .strategy-spec, .metric-select { width: 100%; min-width: 0; height: 31px; padding: 0 9px; border: 1px solid #e8e4da; border-radius: 7px; background: #fff; color: #57564d; font-size: 11px; }
 .strategy-search::placeholder { color: #aaa497; }
 .strategy-actions { display: flex; align-items: center; gap: 6px; margin: 0; }
 .strategy-actions .btn { min-height: 31px; padding: 0 9px; font-size: 10px; }
+.script-controls { grid-template-columns: minmax(120px, 1fr) minmax(140px, 1fr) auto; }
+.script-summary { display: flex; min-width: 0; flex-direction: column; gap: 2px; overflow: hidden; }
+.script-summary strong { overflow: hidden; color: #53554c; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+.script-summary small { overflow: hidden; color: #999282; font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
+.script-data-label { overflow: hidden; color: #8e887b; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+.inline-link { border: 0; padding: 0; background: none; color: #60785f; font: inherit; cursor: pointer; text-decoration: underline; }
 .dock-context { overflow: hidden; color: #8e887b; font-size: 10px; line-height: 1.2; text-overflow: ellipsis; white-space: nowrap; }
 .dock-progress { min-height: 30px; display: flex; align-items: center; gap: 10px; }
 .dock-progress-head { flex: 0 0 auto; display: flex; align-items: center; gap: 8px; color: #716e63; font-size: 10px; }

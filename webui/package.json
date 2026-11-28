@@ -7,6 +7,7 @@
     "dev": "bun --bun ./node_modules/vite/bin/vite.js dev",
     "build": "bun --bun ./node_modules/vite/bin/vite.js build",
     "check": "svelte-check --tsconfig ./tsconfig.json",
+    "build:pinewasm": "node scripts/build-pinewasm.mjs",
     "preview": "vite preview",
     "start": "bun ./build/index.js",
     "build:rust": "bun --bun ./node_modules/vite/bin/vite.js build --config vite.rust.config.ts"

@@ -76,7 +76,7 @@ pub(super) async fn set_execution_strategy_config(
 }
 
 fn normalize_broker_owned_protection_config(config: &mut ExecutionStrategyConfig) {
-    if config.kind != StrategyKind::Native {
+    if config.kind != StrategyKind::Native && config.kind != StrategyKind::Lua {
         return;
     }
 

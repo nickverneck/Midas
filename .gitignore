@@ -31,6 +31,8 @@ target
 .run/
 */.run/
 **/.DS_Store
+webui/static/pinewasm/*
+!webui/static/pinewasm/strategy-worker.js
 **/runs_ga/
 **/runs_rl/
 docs/research/
