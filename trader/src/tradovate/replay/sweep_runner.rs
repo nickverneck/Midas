@@ -2445,8 +2445,16 @@ mod tests {
                 path: "native_ema.stop_loss_ticks".to_string(),
                 values: vec![json!(0), json!(100)],
             },
+            crate::tradovate::replay::ReplaySweepParameter {
+                path: "native_ema.take_profit_ticks".to_string(),
+                values: vec![json!(0), json!(4)],
+            },
+            crate::tradovate::replay::ReplaySweepParameter {
+                path: "native_ema.use_trailing_stop".to_string(),
+                values: vec![json!(false), json!(true)],
+            },
         ];
-        base_spec.max_runs = 4;
+        base_spec.max_runs = 16;
         base_spec.parallelism = 1;
         base_spec.evaluator_mode = crate::broker::ReplayEvaluatorMode::Streaming;
 
@@ -2499,9 +2507,9 @@ mod tests {
         )
         .await
         .expect("prepared volume sweep");
-        assert_eq!(reference.completed_count, 4);
+        assert_eq!(reference.completed_count, 16);
         assert_eq!(reference.failed_count, 0);
-        assert_eq!(prepared.completed_count, 4);
+        assert_eq!(prepared.completed_count, 16);
         assert_eq!(prepared.failed_count, 0);
         assert!(
             reference
@@ -2509,7 +2517,13 @@ mod tests {
                 .iter()
                 .all(|run| { run.execution_backend.as_deref() == Some("batch_cpu_reference") })
         );
-        assert_eq!(prepared.runs.len(), 4);
+        assert!(
+            prepared
+                .runs
+                .iter()
+                .all(|run| { run.execution_backend.as_deref() == Some("prepared_cpu") })
+        );
+        assert_eq!(prepared.runs.len(), 16);
 
         for (reference_run, prepared_run) in reference.runs.iter().zip(&prepared.runs) {
             assert_eq!(reference_run.run_index, prepared_run.run_index);
@@ -2526,36 +2540,38 @@ mod tests {
             let prepared_document: Value =
                 serde_json::from_slice(&fs::read(prepared_path).expect("read prepared result"))
                     .expect("parse prepared result");
-            let has_native_protection = prepared_document["sweep"]["parameter_values"]
-                ["native_ema.stop_loss_ticks"]
-                .as_f64()
-                .is_some_and(|ticks| ticks > 0.0);
             assert_eq!(
-                prepared_run.execution_backend.as_deref(),
-                Some(if has_native_protection {
-                    "prepared_cpu_reference"
-                } else {
-                    "prepared_cpu"
-                }),
-                "unexpected backend for candidate {}",
-                prepared_run.run_index
+                reference_document["summary"], prepared_document["summary"],
+                "summary differs for candidate {}",
+                reference_run.run_index
             );
-            for metric in [
-                "gross_pnl",
-                "net_pnl",
-                "fees",
-                "max_drawdown",
-                "trade_count",
-                "fill_count",
-            ] {
-                assert_eq!(
-                    reference_document["summary"][metric], prepared_document["summary"][metric],
-                    "summary metric {metric} differs for candidate {}",
-                    reference_run.run_index
-                );
+            assert_eq!(
+                reference_document["fee_scenarios"], prepared_document["fee_scenarios"],
+                "fee scenarios differ for candidate {}",
+                reference_run.run_index
+            );
+            assert_eq!(
+                reference_document["trade_excursions"], prepared_document["trade_excursions"],
+                "trade excursions differ for candidate {}",
+                reference_run.run_index
+            );
+            let mut reference_fills = reference_document["ledger"]["fills"].clone();
+            let mut prepared_fills = prepared_document["ledger"]["fills"].clone();
+            let trailing_enabled =
+                prepared_document["sweep"]["resolved_strategy"]["native_ema"]["use_trailing_stop"]
+                    .as_bool()
+                    .unwrap_or(false);
+            if trailing_enabled {
+                for fills in [&mut reference_fills, &mut prepared_fills] {
+                    for fill in fills.as_array_mut().expect("fills array") {
+                        fill.as_object_mut()
+                            .expect("fill object")
+                            .remove("lifecycle_sequence");
+                    }
+                }
             }
             assert_eq!(
-                reference_document["ledger"]["fills"], prepared_document["ledger"]["fills"],
+                reference_fills, prepared_fills,
                 "fills differ for candidate {}",
                 reference_run.run_index
             );

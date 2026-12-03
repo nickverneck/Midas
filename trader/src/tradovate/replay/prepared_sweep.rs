@@ -98,6 +98,7 @@ impl ProtectionSide {
 enum ProtectionReason {
     TakeProfit,
     StopLoss,
+    TrailingStop,
 }
 
 impl ProtectionReason {
@@ -105,6 +106,7 @@ impl ProtectionReason {
         match self {
             Self::TakeProfit => "take_profit",
             Self::StopLoss => "stop_loss",
+            Self::TrailingStop => "trailing_stop",
         }
     }
 }
@@ -780,7 +782,6 @@ impl PreparedEmaSweepInputs {
         let server_volume_bars = child.bar_type.kind() == crate::broker::BarKind::Volume
             && child.resolved_strategy.native_strategy
                 == crate::strategy::NativeStrategyKind::EmaCross
-            && !child.resolved_strategy.native_ema.uses_native_protection()
             && replay.has_cached_server_bars_for(child.bar_type);
         if !replay.has_prepared_time_bar_source()
             || ((!child.bar_type.is_time_based() && !child.bar_type.is_range())
@@ -911,6 +912,9 @@ struct KernelPosition {
 struct KernelProtection {
     side: ProtectionSide,
     order_strategy_id: Option<i64>,
+    trailing_enabled: bool,
+    take_profit_order_id: Option<i64>,
+    stop_loss_order_id: Option<i64>,
     take_profit_price: Option<f64>,
     current_stop_price: Option<f64>,
     trail_trigger_ticks: f64,
@@ -1118,7 +1122,13 @@ fn run_prepared_ema_candidate_with_adx_gate(
                 bar,
                 child.bar_protection_policy,
             ) {
-                append_fill(
+                let order_id = match hit.reason {
+                    ProtectionReason::TakeProfit => protection.take_profit_order_id,
+                    ProtectionReason::StopLoss | ProtectionReason::TrailingStop => {
+                        protection.stop_loss_order_id
+                    }
+                };
+                append_fill_with_overrides(
                     &mut state,
                     replay,
                     child,
@@ -1129,6 +1139,8 @@ fn run_prepared_ema_candidate_with_adx_gate(
                     None,
                     Some(hit.reason.label()),
                     protection.order_strategy_id,
+                    order_id,
+                    None,
                     0,
                     ReplayFillPriceSource::RawBarOhlc,
                 );
@@ -1673,6 +1685,7 @@ fn execute_pending_transition(
                 pending.target_qty,
                 pending.signal_ts_ns,
                 tick_size,
+                None,
             )?;
             state.pending = None;
         }
@@ -1688,6 +1701,7 @@ fn execute_pending_transition(
                 pending.target_qty,
                 pending.signal_ts_ns,
                 tick_size,
+                None,
             )?;
             state.pending = None;
         }
@@ -1722,6 +1736,7 @@ fn execute_pending_transition(
                 let side = ProtectionSide::from_qty(pending.target_qty)
                     .context("reversal target position has no side")?;
                 let protection = make_protection(
+                    state,
                     strategy,
                     side,
                     bar.open,
@@ -1740,8 +1755,9 @@ fn execute_pending_transition(
                 // Broker-owned protection reversals flatten first and then
                 // open the protected target position as a separate strategy
                 // order. Preserve those two fills in the prepared ledger.
+                let lifecycle_sequence = (old_qty != 0).then(|| state.next_lifecycle_sequence());
                 if old_qty != 0 {
-                    append_fill(
+                    append_fill_with_overrides(
                         state,
                         replay,
                         child,
@@ -1752,6 +1768,8 @@ fn execute_pending_transition(
                         Some(pending.signal_ts_ns),
                         None,
                         None,
+                        None,
+                        lifecycle_sequence,
                         child.latency.fixed_latency_ms,
                         ReplayFillPriceSource::RawBarOpen,
                     );
@@ -1768,6 +1786,7 @@ fn execute_pending_transition(
                     pending.target_qty,
                     pending.signal_ts_ns,
                     tick_size,
+                    lifecycle_sequence,
                 )?;
             }
             state.pending = None;
@@ -1787,6 +1806,7 @@ fn fill_target_position(
     target_qty: i32,
     signal_ts_ns: i64,
     tick_size: f64,
+    lifecycle_sequence: Option<u64>,
 ) -> Result<()> {
     let current_qty = state
         .position
@@ -1833,7 +1853,7 @@ fn fill_target_position(
         .native_ema
         .uses_native_protection()
         .then(|| state.next_strategy_id());
-    append_fill(
+    append_fill_with_overrides(
         state,
         replay,
         child,
@@ -1844,11 +1864,14 @@ fn fill_target_position(
         Some(signal_ts_ns),
         None,
         order_strategy_id,
+        None,
+        lifecycle_sequence,
         child.latency.fixed_latency_ms,
         ReplayFillPriceSource::RawBarOpen,
     );
     let side = ProtectionSide::from_qty(target_qty).context("target position has no side")?;
     let protection = make_protection(
+        state,
         strategy,
         side,
         bar.open,
@@ -1867,6 +1890,7 @@ fn fill_target_position(
 }
 
 fn make_protection(
+    state: &mut KernelState,
     strategy: &crate::strategy::ExecutionStrategyConfig,
     side: ProtectionSide,
     entry_price: f64,
@@ -1909,9 +1933,14 @@ fn make_protection(
         // same bar can therefore hit a bracket immediately after entry.
         protection_index.first_fixed_hit(entry_index, side, take_profit_price, stop, policy)
     };
+    let take_profit_order_id = take_profit_price.map(|_| state.next_order_id());
+    let stop_loss_order_id = current_stop_price.map(|_| state.next_order_id());
     Some(KernelProtection {
         side,
         order_strategy_id,
+        trailing_enabled: config.use_trailing_stop,
+        take_profit_order_id,
+        stop_loss_order_id,
         take_profit_price,
         current_stop_price,
         trail_trigger_ticks: config.trail_trigger_ticks,
@@ -1943,15 +1972,16 @@ fn protection_hit_for_bar(
                 (bar.low <= price).then_some((price, ProtectionReason::TakeProfit))
             }
         });
+    let stop_reason = if protection.trailing_active {
+        ProtectionReason::TrailingStop
+    } else {
+        ProtectionReason::StopLoss
+    };
     let stop = protection
         .current_stop_price
         .and_then(|price| match protection.side {
-            ProtectionSide::Long => {
-                (bar.low <= price).then_some((price, ProtectionReason::StopLoss))
-            }
-            ProtectionSide::Short => {
-                (bar.high >= price).then_some((price, ProtectionReason::StopLoss))
-            }
+            ProtectionSide::Long => (bar.low <= price).then_some((price, stop_reason)),
+            ProtectionSide::Short => (bar.high >= price).then_some((price, stop_reason)),
         });
     match (target, stop) {
         (None, None) => None,
@@ -1962,13 +1992,13 @@ fn protection_hit_for_bar(
         }),
         (Some((target_price, _)), Some((stop_price, _))) => {
             let reason = match policy {
-                ReplayBarProtectionPolicy::Conservative => ProtectionReason::StopLoss,
+                ReplayBarProtectionPolicy::Conservative => stop_reason,
                 ReplayBarProtectionPolicy::Optimistic => ProtectionReason::TakeProfit,
                 ReplayBarProtectionPolicy::NearestOpen => {
                     if (bar.open - target_price).abs() + EPSILON < (bar.open - stop_price).abs() {
                         ProtectionReason::TakeProfit
                     } else {
-                        ProtectionReason::StopLoss
+                        stop_reason
                     }
                 }
             };
@@ -1989,7 +2019,10 @@ fn update_trailing_stop(position: &mut KernelPosition, bar: &Bar, tick_size: f64
     let Some(protection) = position.protection.as_mut() else {
         return;
     };
-    if protection.trail_trigger_ticks <= 0.0 || protection.trail_offset_ticks <= 0.0 {
+    if !protection.trailing_enabled
+        || protection.trail_trigger_ticks <= 0.0
+        || protection.trail_offset_ticks <= 0.0
+    {
         return;
     }
     let favorable = match protection.side {
@@ -2057,6 +2090,41 @@ fn append_fill(
     latency_ms: u64,
     fill_source: ReplayFillPriceSource,
 ) {
+    append_fill_with_overrides(
+        state,
+        replay,
+        _child,
+        bar,
+        action,
+        quantity,
+        price,
+        signal_timestamp_ns,
+        exit_reason,
+        order_strategy_id,
+        None,
+        None,
+        latency_ms,
+        fill_source,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_fill_with_overrides(
+    state: &mut KernelState,
+    replay: &ReplayState,
+    _child: &ReplaySweepChildSpec,
+    bar: &Bar,
+    action: &str,
+    quantity: i32,
+    price: f64,
+    signal_timestamp_ns: Option<i64>,
+    exit_reason: Option<&str>,
+    order_strategy_id: Option<i64>,
+    order_id_override: Option<i64>,
+    lifecycle_sequence_override: Option<u64>,
+    latency_ms: u64,
+    fill_source: ReplayFillPriceSource,
+) {
     let signed = if action.eq_ignore_ascii_case("Buy") {
         quantity as f64
     } else {
@@ -2079,8 +2147,9 @@ fn append_fill(
         }
     };
     let fill_id = state.next_fill_id();
-    let order_id = state.next_order_id();
-    let lifecycle_sequence = Some(state.next_lifecycle_sequence());
+    let order_id = order_id_override.unwrap_or_else(|| state.next_order_id());
+    let lifecycle_sequence =
+        lifecycle_sequence_override.or_else(|| Some(state.next_lifecycle_sequence()));
     state.fills.push(ReplayExecutionFill {
         sequence: state.fills.len() as u64,
         lifecycle_sequence,
@@ -2098,7 +2167,7 @@ fn append_fill(
         submission_timestamp_ns: signal_timestamp_ns,
         exchange_arrival_timestamp_ns: signal_timestamp_ns
             .map(|ts| ts.saturating_add((latency_ms as i64).saturating_mul(1_000_000))),
-        acknowledgement_timestamp_ns: Some(bar.ts_ns),
+        acknowledgement_timestamp_ns: exit_reason.is_none().then_some(bar.ts_ns),
         fill_timestamp_ns: bar.ts_ns,
         fill_price_source: fill_source,
         execution_precision: ReplayExecutionPrecision::BarApproximate,
