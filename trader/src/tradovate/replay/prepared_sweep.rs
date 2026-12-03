@@ -777,11 +777,17 @@ impl PreparedEmaSweepInputs {
         config: &AppConfig,
         child: &ReplaySweepChildSpec,
     ) -> Result<(), String> {
+        let server_volume_bars = child.bar_type.kind() == crate::broker::BarKind::Volume
+            && child.resolved_strategy.native_strategy
+                == crate::strategy::NativeStrategyKind::EmaCross
+            && !child.resolved_strategy.native_ema.uses_native_protection()
+            && replay.has_cached_server_bars_for(child.bar_type);
         if !replay.has_prepared_time_bar_source()
-            || (!child.bar_type.is_time_based() && !child.bar_type.is_range())
+            || ((!child.bar_type.is_time_based() && !child.bar_type.is_range())
+                && !server_volume_bars)
         {
             return Err(
-                "prepared kernel requires cached server bars or cached raw-tick-derived time/range bars; tick/volume bars are excluded"
+                "prepared kernel requires cached server bars or cached raw-tick-derived time/range bars; tick bars are excluded, and cached volume bars currently require an unprotected EMA cross candidate"
                     .to_string(),
             );
         }
@@ -953,9 +959,11 @@ struct KernelState {
 impl KernelState {
     fn new() -> Self {
         Self {
-            next_fill_id: 10_000,
-            next_order_id: 1_000,
-            next_strategy_id: 40_000,
+            // ReplayBrokerState uses zero as its initial counter and applies
+            // the minimum ID when incrementing. Match that sequence exactly.
+            next_fill_id: 0,
+            next_order_id: 0,
+            next_strategy_id: 0,
             next_lifecycle_sequence: 1,
             ..Self::default()
         }
@@ -1688,14 +1696,22 @@ fn execute_pending_transition(
                 .position
                 .map(|position| position.qty)
                 .unwrap_or_default();
-            if old_qty != 0 {
+            if old_qty != 0 && !strategy.native_ema.uses_native_protection() {
+                // The reference execution submits one market order for the
+                // target-position delta on reversals (for example, Buy 2 to
+                // move from short 1 to long 1). Keep that single fill in the
+                // prepared ledger so trade and fee artifacts match it.
                 append_fill(
                     state,
                     replay,
                     child,
                     bar,
-                    if old_qty > 0 { "Sell" } else { "Buy" },
-                    old_qty.abs(),
+                    if pending.target_qty > 0 {
+                        "Buy"
+                    } else {
+                        "Sell"
+                    },
+                    old_qty.abs().saturating_add(pending.target_qty.abs()),
                     bar.open,
                     Some(pending.signal_ts_ns),
                     None,
@@ -1703,20 +1719,57 @@ fn execute_pending_transition(
                     child.latency.fixed_latency_ms,
                     ReplayFillPriceSource::RawBarOpen,
                 );
-                state.position = None;
+                let side = ProtectionSide::from_qty(pending.target_qty)
+                    .context("reversal target position has no side")?;
+                let protection = make_protection(
+                    strategy,
+                    side,
+                    bar.open,
+                    bar_index,
+                    tick_size,
+                    child.bar_protection_policy,
+                    protection_index,
+                    None,
+                );
+                state.position = Some(KernelPosition {
+                    qty: pending.target_qty,
+                    entry_price: bar.open,
+                    protection,
+                });
+            } else {
+                // Broker-owned protection reversals flatten first and then
+                // open the protected target position as a separate strategy
+                // order. Preserve those two fills in the prepared ledger.
+                if old_qty != 0 {
+                    append_fill(
+                        state,
+                        replay,
+                        child,
+                        bar,
+                        if old_qty > 0 { "Sell" } else { "Buy" },
+                        old_qty.abs(),
+                        bar.open,
+                        Some(pending.signal_ts_ns),
+                        None,
+                        None,
+                        child.latency.fixed_latency_ms,
+                        ReplayFillPriceSource::RawBarOpen,
+                    );
+                    state.position = None;
+                }
+                fill_target_position(
+                    state,
+                    replay,
+                    child,
+                    strategy,
+                    protection_index,
+                    bar,
+                    bar_index,
+                    pending.target_qty,
+                    pending.signal_ts_ns,
+                    tick_size,
+                )?;
             }
-            fill_target_position(
-                state,
-                replay,
-                child,
-                strategy,
-                protection_index,
-                bar,
-                bar_index,
-                pending.target_qty,
-                pending.signal_ts_ns,
-                tick_size,
-            )?;
             state.pending = None;
         }
     }

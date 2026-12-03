@@ -1681,14 +1681,15 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::broker::{
-        BarType, CandleMode, ReplayEngineMode, ReplayFillModel, ReplayLatencyConfig,
+        Bar, BarType, CandleMode, ReplayEngineMode, ReplayFillModel, ReplayLatencyConfig,
     };
     use crate::config::TradingEnvironment;
     use crate::replay_cache::{
         ReplayCacheContract, ReplayCacheInstrument, ReplayCacheLibrary, ReplayCacheRawTickRow,
-        ReplayCacheRawTicksWrite, ReplayCacheTickSpecs, ReplayCacheTimeRange,
-        ReplayDatasetSessionPreset, ReplayDatasetSourceRef, ReplayDatasetView,
-        ReplayDatasetViewStore, ReplayDatasetWarmupPolicy, write_raw_ticks_parquet_cache,
+        ReplayCacheRawTicksWrite, ReplayCacheServerBarsWrite, ReplayCacheSourceKind,
+        ReplayCacheTickSpecs, ReplayCacheTimeRange, ReplayDatasetSessionPreset,
+        ReplayDatasetSourceRef, ReplayDatasetView, ReplayDatasetViewStore,
+        ReplayDatasetWarmupPolicy, write_raw_ticks_parquet_cache, write_server_bars_jsonl_cache,
     };
     use crate::strategy::ExecutionStrategyConfig;
     use chrono::{Duration as ChronoDuration, TimeZone};
@@ -2342,6 +2343,227 @@ mod tests {
         let _ = fs::remove_dir_all(failed_output_root);
         let _ = fs::remove_dir_all(cache_root);
         let _ = fs::remove_dir_all(output_root);
+    }
+
+    #[tokio::test]
+    async fn prepared_cpu_cached_server_volume_sweep_matches_batch_reference() {
+        let nonce = Utc::now().timestamp_nanos_opt().unwrap_or_default();
+        let cache_root = std::env::temp_dir().join(format!("trader-volume-sweep-cache-{nonce}"));
+        let reference_output =
+            std::env::temp_dir().join(format!("trader-volume-sweep-reference-{nonce}"));
+        let prepared_output =
+            std::env::temp_dir().join(format!("trader-volume-sweep-prepared-{nonce}"));
+        fs::create_dir_all(&cache_root).expect("create cache root");
+
+        let base = Utc.with_ymd_and_hms(2026, 7, 23, 0, 0, 0).single().unwrap();
+        let bar_count = 256usize;
+        let mut previous_close = 100.0;
+        let bars = (0..bar_count)
+            .map(|index| {
+                let ts = base + ChronoDuration::minutes(index as i64);
+                let close = 100.0 + (index as f64 * 0.31).sin() * 3.0 + (index as f64 * 0.01);
+                let open = previous_close;
+                previous_close = close;
+                Bar {
+                    ts_ns: ts.timestamp_nanos_opt().unwrap(),
+                    open,
+                    high: open.max(close) + 0.5,
+                    low: open.min(close) - 0.5,
+                    close,
+                    volume: Some(1_000.0),
+                }
+            })
+            .collect::<Vec<_>>();
+        let end = base + ChronoDuration::minutes((bar_count - 1) as i64);
+        write_server_bars_jsonl_cache(ReplayCacheServerBarsWrite {
+            cache_root: cache_root.clone(),
+            target: None,
+            provider: BrokerKind::Tradovate,
+            env: TradingEnvironment::Sim,
+            instrument: ReplayCacheInstrument {
+                symbol: "ES".to_string(),
+                name: None,
+                exchange: None,
+            },
+            contract: ReplayCacheContract {
+                symbol: "ESU6".to_string(),
+                id: Some(123),
+                expiration: None,
+            },
+            request_start: base,
+            request_end: end,
+            source_kind: ReplayCacheSourceKind::ServerBars,
+            download_request: json!({"source": "prepared-volume-sweep-test"}),
+            bar_type: BarType::volume(1_000),
+            tick_specs: ReplayCacheTickSpecs {
+                tick_size: 0.25,
+                value_per_point: 50.0,
+            },
+            contract_metadata: None,
+            session_template: Some("Globex".to_string()),
+            bars,
+            warnings: Vec::new(),
+            display_name: Some("Prepared volume sweep fixture".to_string()),
+            tags: None,
+            notes: None,
+        })
+        .expect("write cached volume bars");
+
+        let library = ReplayCacheLibrary::scan(cache_root.clone());
+        let dataset = library.datasets.first().expect("volume fixture dataset");
+        let view = ReplayDatasetView::for_dataset(
+            &cache_root,
+            dataset,
+            "prepared-volume-sweep-view",
+            ReplayCacheTimeRange::new(base, end).expect("fixture evaluation range"),
+            "UTC",
+            ReplayDatasetSessionPreset::FullSource,
+            ReplayDatasetWarmupPolicy::default(),
+        )
+        .expect("fixture dataset view");
+        ReplayDatasetViewStore::new(&cache_root)
+            .save(&view)
+            .expect("save fixture view");
+
+        let mut base_spec = ReplaySweepSpec::default();
+        base_spec.base_dataset_view = view;
+        base_spec.bar_type = BarType::volume(1_000);
+        base_spec.base_strategy.native_strategy = crate::strategy::NativeStrategyKind::EmaCross;
+        base_spec.base_strategy.blockout_enabled = false;
+        base_spec.base_strategy.native_ema.fast_length = 3;
+        base_spec.base_strategy.native_ema.slow_length = 8;
+        base_spec.parameters = vec![
+            crate::tradovate::replay::ReplaySweepParameter {
+                path: "native_ema.fast_length".to_string(),
+                values: vec![json!(3), json!(5)],
+            },
+            crate::tradovate::replay::ReplaySweepParameter {
+                path: "native_ema.slow_length".to_string(),
+                values: vec![json!(8)],
+            },
+            crate::tradovate::replay::ReplaySweepParameter {
+                path: "native_ema.stop_loss_ticks".to_string(),
+                values: vec![json!(0), json!(100)],
+            },
+        ];
+        base_spec.max_runs = 4;
+        base_spec.parallelism = 1;
+        base_spec.evaluator_mode = crate::broker::ReplayEvaluatorMode::Streaming;
+
+        let mut reference_spec = base_spec.clone();
+        reference_spec.sweep_id = "prepared-volume-reference".to_string();
+        reference_spec.name = "Volume bars · batch reference".to_string();
+        reference_spec.execution_mode = ReplaySweepExecutionMode::BatchCpu;
+        reference_spec.output_dir = reference_output.clone();
+        let reference_spec_path = cache_root.join("reference-sweep.json");
+        reference_spec
+            .save(&reference_spec_path)
+            .expect("save reference sweep");
+
+        let mut prepared_spec = base_spec;
+        prepared_spec.sweep_id = "prepared-volume-kernel".to_string();
+        prepared_spec.name = "Volume bars · prepared kernel".to_string();
+        prepared_spec.execution_mode = ReplaySweepExecutionMode::PreparedCpu;
+        prepared_spec.output_dir = prepared_output.clone();
+        let prepared_spec_path = cache_root.join("prepared-sweep.json");
+        prepared_spec
+            .save(&prepared_spec_path)
+            .expect("save prepared sweep");
+
+        let mut config = AppConfig::default();
+        config.broker = BrokerKind::Tradovate;
+        config.replay_cache_dir = cache_root.clone();
+        let reference = run_replay_sweep_with_interrupt(
+            &config,
+            &reference_spec_path,
+            true,
+            false,
+            false,
+            None,
+            Some(crate::broker::ReplayEvaluatorMode::Streaming),
+            Box::pin(futures_util::future::pending()),
+            None,
+        )
+        .await
+        .expect("batch reference volume sweep");
+        let prepared = run_replay_sweep_with_interrupt(
+            &config,
+            &prepared_spec_path,
+            true,
+            false,
+            false,
+            None,
+            Some(crate::broker::ReplayEvaluatorMode::Streaming),
+            Box::pin(futures_util::future::pending()),
+            None,
+        )
+        .await
+        .expect("prepared volume sweep");
+        assert_eq!(reference.completed_count, 4);
+        assert_eq!(reference.failed_count, 0);
+        assert_eq!(prepared.completed_count, 4);
+        assert_eq!(prepared.failed_count, 0);
+        assert!(
+            reference
+                .runs
+                .iter()
+                .all(|run| { run.execution_backend.as_deref() == Some("batch_cpu_reference") })
+        );
+        assert_eq!(prepared.runs.len(), 4);
+
+        for (reference_run, prepared_run) in reference.runs.iter().zip(&prepared.runs) {
+            assert_eq!(reference_run.run_index, prepared_run.run_index);
+            assert_eq!(reference_run.status, "completed");
+            assert_eq!(prepared_run.status, "completed");
+            let reference_path = reference_run
+                .result_path
+                .as_ref()
+                .expect("reference result");
+            let prepared_path = prepared_run.result_path.as_ref().expect("prepared result");
+            let reference_document: Value =
+                serde_json::from_slice(&fs::read(reference_path).expect("read reference result"))
+                    .expect("parse reference result");
+            let prepared_document: Value =
+                serde_json::from_slice(&fs::read(prepared_path).expect("read prepared result"))
+                    .expect("parse prepared result");
+            let has_native_protection = prepared_document["sweep"]["parameter_values"]
+                ["native_ema.stop_loss_ticks"]
+                .as_f64()
+                .is_some_and(|ticks| ticks > 0.0);
+            assert_eq!(
+                prepared_run.execution_backend.as_deref(),
+                Some(if has_native_protection {
+                    "prepared_cpu_reference"
+                } else {
+                    "prepared_cpu"
+                }),
+                "unexpected backend for candidate {}",
+                prepared_run.run_index
+            );
+            for metric in [
+                "gross_pnl",
+                "net_pnl",
+                "fees",
+                "max_drawdown",
+                "trade_count",
+                "fill_count",
+            ] {
+                assert_eq!(
+                    reference_document["summary"][metric], prepared_document["summary"][metric],
+                    "summary metric {metric} differs for candidate {}",
+                    reference_run.run_index
+                );
+            }
+            assert_eq!(
+                reference_document["ledger"]["fills"], prepared_document["ledger"]["fills"],
+                "fills differ for candidate {}",
+                reference_run.run_index
+            );
+        }
+
+        let _ = fs::remove_dir_all(cache_root);
+        let _ = fs::remove_dir_all(reference_output);
+        let _ = fs::remove_dir_all(prepared_output);
     }
 
     #[test]

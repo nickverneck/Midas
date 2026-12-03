@@ -112,6 +112,17 @@ impl ReplayState {
         )
     }
 
+    pub(super) fn has_cached_server_bars_for(
+        &self,
+        requested_bar_type: crate::broker::BarType,
+    ) -> bool {
+        matches!(
+            &self.data,
+            ReplayDataSource::CachedServerBars { bar_type, .. }
+                if *bar_type == requested_bar_type
+        )
+    }
+
     pub(super) fn market_tick_size(&self) -> Option<f64> {
         self.market_specs.tick_size
     }
