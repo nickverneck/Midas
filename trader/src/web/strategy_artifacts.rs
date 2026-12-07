@@ -199,6 +199,129 @@ pub async fn replay_results(job: &ArtifactJob) -> AResult<Value> {
     }
     Ok(response)
 }
+
+/// Project a sweep's durable plan and latest lifecycle snapshot into a bounded
+/// table. This intentionally uses only the parent plan/status/summary files;
+/// child result artifacts are not needed for topology.
+pub fn sweep_topology(
+    plan: &Value,
+    status_snapshot: Option<&Value>,
+    summary: Option<&Value>,
+    job_sweep_id: &str,
+    job_status: &str,
+) -> AResult<Value> {
+    let children = plan
+        .get("children")
+        .and_then(Value::as_array)
+        .ok_or_else(|| err(400, "Sweep plan has an unsupported schema."))?;
+    if children.len() > 10_000 {
+        return Err(err(400, "Sweep plan has excessive candidate rows."));
+    }
+
+    // A final summary is authoritative once it exists. Until then, status is
+    // refreshed after each child and contains the newest available outcome.
+    let source = summary.or(status_snapshot);
+    let source_runs = source
+        .and_then(|v| v.get("runs"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if source_runs.len() > 10_000 {
+        return Err(err(400, "Sweep status has excessive candidate rows."));
+    }
+    let by_index = source_runs
+        .iter()
+        .filter_map(|row| Some((row.get("run_index")?.as_u64()?, row)))
+        .collect::<HashMap<_, _>>();
+
+    let mut planned = 0usize;
+    let mut completed = 0usize;
+    let mut failed = 0usize;
+    let mut skipped_count = 0usize;
+    let mut terminal_count = 0usize;
+    let mut rows = Vec::with_capacity(children.len());
+    for child in children {
+        let Some(index) = child.get("run_index").and_then(Value::as_u64) else {
+            return Err(err(400, "Sweep plan has a malformed candidate row."));
+        };
+        planned += 1;
+        let outcome = by_index.get(&index).copied();
+        let skipped = outcome
+            .and_then(|r| r.get("skipped"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || outcome
+                .and_then(|r| r.get("status"))
+                .and_then(Value::as_str)
+                == Some("skipped");
+        let candidate_status = outcome
+            .and_then(|r| r.get("status"))
+            .and_then(Value::as_str)
+            .unwrap_or("pending");
+        match candidate_status {
+            "completed" | "complete" => {
+                completed += 1;
+                terminal_count += 1;
+            }
+            "failed" => {
+                failed += 1;
+                terminal_count += 1;
+            }
+            "skipped" => terminal_count += 1,
+            _ => {}
+        }
+        if skipped {
+            skipped_count += 1;
+        }
+        let metric = |name: &str| {
+            outcome
+                .and_then(|r| r.get(name))
+                .cloned()
+                .unwrap_or(Value::Null)
+        };
+        rows.push(json!({
+            "runIndex": index,
+            "runId": child.get("run_id").cloned().unwrap_or(Value::Null),
+            "status": candidate_status,
+            "skipped": skipped,
+            "parameters": child.get("parameter_values").cloned().unwrap_or(Value::Null),
+            "metrics": {
+                "grossPnl": metric("gross_pnl"),
+                "netPnl": metric("net_pnl"),
+                "fees": metric("fees"),
+                "maxDrawdown": metric("max_drawdown"),
+                "tradeCount": metric("trade_count"),
+                "fillCount": metric("fill_count"),
+            },
+            "error": outcome.and_then(|r| r.get("error")).cloned().unwrap_or(Value::Null),
+        }));
+    }
+    let skipped = skipped_count;
+    let pending = planned.saturating_sub(terminal_count);
+    let axes = plan
+        .pointer("/spec/parameters")
+        .cloned()
+        .unwrap_or_else(|| Value::Array(Vec::new()));
+    Ok(json!({
+        "sweepId": plan.pointer("/spec/sweep_id").and_then(Value::as_str).unwrap_or(job_sweep_id),
+        "status": source.and_then(|v| v.get("status")).and_then(Value::as_str).unwrap_or(job_status),
+        "parameterAxes": axes,
+        "candidates": rows,
+        "plannedCount": planned,
+        "completedCount": completed,
+        "failedCount": failed,
+        "skippedCount": skipped,
+        "pendingCount": pending,
+    }))
+}
+
+async fn optional_json_artifact(root: &Path, path: &Path) -> AResult<Option<Value>> {
+    match json_artifact(root, path, MAX_JSON).await {
+        Ok(v) => Ok(Some(v)),
+        Err(ArtifactError(404, _)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
 async fn read_csv_if_contained(root: &Path, path: &Path) -> AResult<Vec<Map<String, Value>>> {
     let p = match canonical_file(root, path, MAX_CSV).await {
         Ok(p) => p,
@@ -472,6 +595,54 @@ pub(super) async fn results_handler(
     };
     let j = job.lock().await;
     match replay_results(&artifact_job(&j)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => response_error(e),
+    }
+}
+pub(super) async fn topology_handler(
+    State(state): State<ApiState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let job = match fetch_job(&state, &id).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let guard = job.lock().await;
+    if guard.operation != "run" && guard.operation != "lua-run" {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error":"Replay job not found."})),
+        )
+            .into_response();
+    }
+    let job_sweep_id = guard.sweep_id.clone();
+    let job_status = guard.status.clone();
+    let output_dir = guard.output_dir.clone();
+    drop(guard);
+
+    let root = match canonical_directory(&state.jobs_root, &output_dir).await {
+        Ok(v) => v,
+        Err(e) => return response_error(e),
+    };
+    let plan = match json_artifact(&root, &root.join("sweep-plan.json"), MAX_JSON).await {
+        Ok(v) => v,
+        Err(e) => return response_error(e),
+    };
+    let status = match optional_json_artifact(&root, &root.join("sweep-status.json")).await {
+        Ok(v) => v,
+        Err(e) => return response_error(e),
+    };
+    let summary = match optional_json_artifact(&root, &root.join("sweep-summary.json")).await {
+        Ok(v) => v,
+        Err(e) => return response_error(e),
+    };
+    match sweep_topology(
+        &plan,
+        status.as_ref(),
+        summary.as_ref(),
+        &job_sweep_id,
+        &job_status,
+    ) {
         Ok(v) => Json(v).into_response(),
         Err(e) => response_error(e),
     }
@@ -807,6 +978,7 @@ pub(super) fn router(_state: ApiState) -> axum::Router<ApiState> {
     use axum::routing::get;
     axum::Router::new()
         .route("/api/strategy/jobs/{id}/results", get(results_handler))
+        .route("/api/strategy/jobs/{id}/topology", get(topology_handler))
         .route("/api/strategy/jobs/{id}/heatmap", get(heatmap_handler))
         .route(
             "/api/strategy/jobs/{id}/candidate",
@@ -1142,6 +1314,76 @@ mod tests {
             m["cells"][0]["cells"][1]["candidates"][0]["status"],
             "missing_result"
         );
+    }
+    #[test]
+    fn topology_joins_live_status_to_the_plan_and_counts_remaining_rows() {
+        let plan = json!({"spec":{"sweep_id":"sweep-1","parameters":[{"path":"fast","values":[2,4]}]},"children":[
+            {"run_id":"r0","run_index":0,"parameter_values":{"fast":2}},
+            {"run_id":"r1","run_index":1,"parameter_values":{"fast":4}},
+            {"run_id":"r2","run_index":2,"parameter_values":{"fast":6}}
+        ]});
+        let status = json!({"status":"running","runs":[
+            {"run_id":"r1","run_index":1,"status":"completed","skipped":false,"net_pnl":12.5,"fill_count":3},
+            {"run_id":"r0","run_index":0,"status":"failed","skipped":false,"error":"bad data"}
+        ]});
+        let result = sweep_topology(&plan, Some(&status), None, "fallback", "running").unwrap();
+        assert_eq!(result["sweepId"], "sweep-1");
+        assert_eq!(result["status"], "running");
+        assert_eq!(result["parameterAxes"][0]["path"], "fast");
+        assert_eq!(result["candidates"][1]["metrics"]["netPnl"], 12.5);
+        assert_eq!(result["candidates"][1]["metrics"]["fillCount"], 3);
+        assert_eq!(result["candidates"][2]["status"], "pending");
+        assert_eq!(result["candidates"][0]["error"], "bad data");
+        assert_eq!(result["plannedCount"], 3);
+        assert_eq!(result["completedCount"], 1);
+        assert_eq!(result["failedCount"], 1);
+        assert_eq!(result["pendingCount"], 1);
+    }
+    #[test]
+    fn topology_prefers_final_summary_and_maps_skipped_rows() {
+        let plan = json!({"spec":{"sweep_id":"s"},"children":[
+            {"run_id":"r0","run_index":0,"parameter_values":{"x":1}},
+            {"run_id":"r1","run_index":1,"parameter_values":{"x":2}}
+        ]});
+        let status = json!({"status":"running","runs":[
+            {"run_index":0,"status":"failed","error":"stale"}
+        ]});
+        let summary = json!({"status":"cancelled","runs":[
+            {"run_index":0,"status":"completed","skipped":false,"gross_pnl":7.0},
+            {"run_index":1,"status":"skipped","skipped":true,"error":"cancelled before start"}
+        ]});
+        let result = sweep_topology(
+            &plan,
+            Some(&status),
+            Some(&summary),
+            "fallback",
+            "cancelled",
+        )
+        .unwrap();
+        assert_eq!(result["status"], "cancelled");
+        assert_eq!(result["candidates"][0]["metrics"]["grossPnl"], 7.0);
+        assert_eq!(result["candidates"][0]["error"], Value::Null);
+        assert_eq!(result["candidates"][1]["status"], "skipped");
+        assert_eq!(result["candidates"][1]["skipped"], true);
+        assert_eq!(result["completedCount"], 1);
+        assert_eq!(result["skippedCount"], 1);
+        assert_eq!(result["pendingCount"], 0);
+    }
+    #[test]
+    fn topology_counts_reused_completed_candidates_as_skipped_and_terminal() {
+        let plan = json!({"spec":{"sweep_id":"s"},"children":[
+            {"run_id":"reused","run_index":0,"parameter_values":{"x":1}},
+            {"run_id":"pending","run_index":1,"parameter_values":{"x":2}}
+        ]});
+        let status = json!({"status":"running","runs":[
+            {"run_id":"reused","run_index":0,"status":"completed","skipped":true,"net_pnl":5.0}
+        ]});
+        let result = sweep_topology(&plan, Some(&status), None, "fallback", "running").unwrap();
+        assert_eq!(result["candidates"][0]["status"], "completed");
+        assert_eq!(result["candidates"][0]["skipped"], true);
+        assert_eq!(result["completedCount"], 1);
+        assert_eq!(result["skippedCount"], 1);
+        assert_eq!(result["pendingCount"], 1);
     }
     #[test]
     fn csv_bad_shape_rejected() {

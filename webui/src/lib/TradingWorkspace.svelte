@@ -4,6 +4,7 @@
  import ReplayResults from '$lib/ReplayResults.svelte';
  import StrategyBuilder from '$lib/StrategyBuilder.svelte';
  import SweepHeatmap from '$lib/SweepHeatmap.svelte';
+ import SweepTopology3D from '$lib/SweepTopology3D.svelte';
  import ReplayJobProgress from '$lib/ReplayJobProgress.svelte';
  import StrategyCandidateImport from '$lib/StrategyCandidateImport.svelte';
  import StandaloneMarketSource from '$lib/StandaloneMarketSource.svelte';
@@ -17,12 +18,19 @@
  type Dataset={id:string;display_name:string;provider:string;environment:string;instrument:{symbol?:string;name?:string;[key:string]:unknown};coverage:Record<string,unknown>;source_status:string;series:Series[]};
  type Catalog={datasets:Dataset[];warnings:string[]}; type CacheBar={timestamp_ns:string;open:number;high:number;low:number;close:number;volume:number|null}; type CachePage={dataset_id:string;series:Series;source_status:string;offset:number;limit:number;total:number;bars:CacheBar[]};
  type FeeSchedule={name:string;currency:string;commissionPerContract:number;exchangePerContract:number;clearingPerContract:number;regulatoryPerContract:number;miscPerContract:number}; type FeePreset={id:string;feeSchedule:FeeSchedule}; type Sweep={id:string;name:string;sweepId:string;datasetViewId?:string;nativeStrategy?:string;feeSchedule?:FeeSchedule}; type ScriptSweepParameter={name:string;kind:'Lua'|'Int'|'Float';inputId?:number;defaultValue:string;start:string;end:string;step:string;enabled:boolean}; type ScriptStrategy={id:string;name:string;mode:'lua'|'pine';source:string;filename:string;contextSweepId:string;updatedAt:string;sweepParameters?:ScriptSweepParameter[]}; type StrategyJob={id:string;operation:'validate'|'run'|'rank'|'lua-validate'|'lua-run';sweepId:string;status:'queued'|'running'|'complete'|'failed'|'cancelled';createdAt:string;updatedAt:string;progress?:unknown;result?:unknown;error?:string;metric?:string;sweepParameterCount?:number}; type StrategyCatalog={sweeps:Sweep[];jobs:StrategyJob[]};
- let showTools=false; let showAnalysis=false; let showResultsMenu=false; let chartEl:HTMLDivElement; let chart:IChartApi|undefined; let candleSeries:any; let chartSource=''; let raw:Candle[]=[]; let chartTimestampLabels=new Map<number,string>(); let csvName=''; let csvError=''; let symbol='—'; let timeframe='5 min'; let barType='Time bars'; let strategy='EMA crossover'; let source='Upload CSV'; let saved:Saved[]=[]; let configName='Untitled workspace'; let toast=''; let showSaved=false; let heikin=false; let strategyBuilderView:'new'|'load'='new'; let selectedScriptStrategy:ScriptStrategy|undefined; let pineBusy=false; let pineError=''; let pineOutput=''; let pineLastOperation:'validate'|'run'|'sweep'|''='';
+ type TopologySnapshot={sweepId:string;status:string;axes:{path:string;values:(string|number|boolean|null)[]}[];runs:{runIndex:number;runId:string;status:string;skipped:boolean;parameters:Record<string,unknown>;metrics:{grossPnl:number|null;netPnl:number|null;fees:number|null;maxDrawdown:number|null;tradeCount:number|null;fillCount:number|null};error:string|null}[];counts:{planned:number;completed:number;failed:number;skipped:number;pending:number}};
+ type PineSweepHistory={id:string;strategyId:string;strategyName:string;source:string;sweepId:string;storedAt:string;status:string;enabledRanges:{name:string;kind:string;start:string;end:string;step:string;values:(number|string)[]}[];snapshot:TopologySnapshot;feeSchedule:FeeSchedule;dataset:{symbol:string;timeframe:string;barKind:string;barCount:number;startTime:string|null;endTime:string|null}};
+	 const PINE_HISTORY_KEY='midas-pine-sweep-history'; const PINE_HISTORY_SELECTION_KEY='midas-pine-sweep-history-selection'; const PINE_HISTORY_MAX=8; const PINE_HISTORY_MAX_CHARS=2_000_000;
+ let showTools=false; let showAnalysis=false; let showTopology=false; let topologyMounted=false; let showResultsMenu=false; let chartEl:HTMLDivElement; let chart:IChartApi|undefined; let candleSeries:any; let chartSource=''; let raw:Candle[]=[]; let chartTimestampLabels=new Map<number,string>(); let csvName=''; let csvError=''; let symbol='—'; let timeframe='5 min'; let barType='Time bars'; let strategy='EMA crossover'; let source='Upload CSV'; let saved:Saved[]=[]; let configName='Untitled workspace'; let toast=''; let showSaved=false; let heikin=false; let strategyBuilderView:'new'|'load'='new'; let selectedScriptStrategy:ScriptStrategy|undefined; let pineBusy=false; let pineError=''; let pineOutput=''; let pineLastOperation:'validate'|'run'|'sweep'|''='';
  let toolsDialog: HTMLDialogElement | undefined;
  let analysisDialog: HTMLDialogElement | undefined;
+ let topologyDialog: HTMLDialogElement | undefined;
+	let selectedReplayRunId = '';
  let providerDialog: HTMLDialogElement | undefined;
  let catalog:Dataset[]=[]; let selectedDataset:Dataset|undefined; let catalogWarnings:string[]=[]; let catalogError=''; let catalogRequest=0; let cacheLoading=false; let cacheError=''; let cacheStatus=''; let cacheDatasetId=''; let cacheSeriesKey=''; let rawBarValue=1; let cachePageCount=0; let cacheTotal=0; let restoredWithoutData=false; let cacheRequest=0;
  let sweeps:Sweep[]=[]; let strategyJobs:StrategyJob[]=[]; let strategyError=''; let strategyLoading=false; let strategySweepId=''; let strategySearch=''; let strategyMetric='robustness'; let selectedRunJobId=''; let selectedHistoryJobId=''; let strategyBusy=false; let strategyActionError=''; let strategyPoll=0; let strategyPollBusy=false;
+ let pineProgress:any[]=[]; let pineTopologySnapshot:TopologySnapshot|undefined; let pineSweepId=''; let pineTopologySourceId='';
+	let pineSweepHistory:PineSweepHistory[]=[]; let pineHistorySelectionByStrategy:Record<string,string>={}; let pineHistoryNotice=''; let pineSweepContext:{time:number[];feeSchedule:FeeSchedule;dimensions:{parameter:ScriptSweepParameter;values:number[]}[];symbol:string;timeframe:string;barKind:string}|undefined;
  type LiveBar={ts_ns:string;open:number;high:number;low:number;close:number;volume?:number}; type ProviderSnapshot={connection_status:string;chart_freshness:string;contract:string;bar_kind:string;bar_value:number;bars:LiveBar[];fidelity:string;broker_source:string;observed_at:string|null;latest_bar_ts_ns:string|null}; let providerBars:LiveBar[]=[]; let providerError=''; let providerMeta=''; let providerStatus='ended'; let liveBars:LiveBar[]=[]; let liveError=''; let liveStatus='disconnected'; let liveUpdatedAt=0; let liveNow=Date.now(); let livePoll=0; let liveBusy=false; const liveEpoch=new RequestEpoch(); let liveAbort:AbortController|undefined;
  const rankMetrics=['robustness','net-pnl','gross-pnl','fees','max-drawdown','required-account-size','return-required','profit-factor','win-rate','trade-count','average-trade','average-giveback','largest-giveback','mfe-capture'];
  $: activeJob=strategyJobs.find(x=>x.status==='queued'||x.status==='running');
@@ -32,6 +40,9 @@
  $: if(historyJobs.length&&!historyJobs.some(x=>x.id===selectedHistoryJobId)) selectedHistoryJobId=historyJobs[0].id;
  $: selectedHistoryJob=historyJobs.find(x=>x.id===selectedHistoryJobId);
  $: selectedSweep=sweeps.find(x=>x.id===strategySweepId);
+	$: luaContextSpecId=selectedScriptStrategy?.contextSweepId;
+	$: selectedLuaContextSweep=sweeps.find(x=>x.id===luaContextSpecId||x.sweepId===luaContextSpecId);
+	$: selectedLuaContextSweepId=selectedLuaContextSweep?.sweepId??luaContextSpecId;
 	$: feePresetOptions=Array.from(new Map(sweeps.flatMap(x=>x.feeSchedule?[[feeScheduleKey(x.feeSchedule),x.feeSchedule] as const]:[])).entries()).map(([id,feeSchedule])=>({id,feeSchedule}));
 	$: selectedPineFeePreset=selectedScriptStrategy?.mode==='pine'?resolvePineFeePreset(selectedScriptStrategy.contextSweepId):undefined;
 	$: selectedScriptSweepPlan=selectedScriptStrategy?buildScriptSweepPlan(selectedScriptStrategy):undefined;
@@ -46,6 +57,13 @@
  $: if(completedRuns.length&&!completedRuns.some(x=>x.id===selectedRunJobId)) selectedRunJobId=completedRuns[0].id;
  $: selectedRun=completedRuns.find(x=>x.id===selectedRunJobId)??completedRuns[0];
  $: displayRun=selectedHistoryJob && (selectedHistoryJob.operation==='run'||selectedHistoryJob.operation==='lua-run') && selectedHistoryJob.status==='complete' ? selectedHistoryJob : selectedRun;
+	$: activeTopologyJob=activeJob&&(activeJob.operation==='run'||activeJob.operation==='lua-run')?activeJob:undefined;
+	$: completedTopologyJob=selectedScriptStrategy?.mode==='lua'?(selectedHistoryJob?.operation==='lua-run'&&selectedHistoryJob.status==='complete'&&selectedHistoryJob.sweepId===selectedLuaContextSweepId?selectedHistoryJob:[...strategyJobs].filter(job=>job.operation==='lua-run'&&job.status==='complete'&&job.sweepId===selectedLuaContextSweepId).sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt))[0]):selectedHistoryJob&&(selectedHistoryJob.operation==='run'||selectedHistoryJob.operation==='lua-run')&&selectedHistoryJob.status==='complete'&&selectedHistoryJob.sweepId===selectedSweep?.sweepId?selectedHistoryJob:selectedRun;
+	$: topologyJobId=selectedScriptStrategy?.mode==='pine'?undefined:activeTopologyJob?.id??completedTopologyJob?.id;
+	$: selectedPineHistoryId=selectedScriptStrategy?.mode==='pine'?pineHistorySelectionByStrategy[selectedScriptStrategy.id]??'':'';
+	$: selectedPineHistory=pineSweepHistory.find(item=>item.strategyId===selectedScriptStrategy?.id&&item.id===selectedPineHistoryId);
+	$: displayedPineTopology=selectedScriptStrategy?.mode==='pine'?(selectedPineHistory?.snapshot??(pineTopologySourceId===selectedScriptStrategy.id?pineTopologySnapshot:undefined)):undefined;
+	$: topologyAvailable=!!topologyJobId||(selectedScriptStrategy?.mode==='pine'&&!!displayedPineTopology);
  const strategyResultText=(job:StrategyJob)=>{const result=job.result as {output?:unknown}|undefined;return typeof result?.output==='string'?result.output:JSON.stringify(job.result,null,2)};
 	function pineOutputSummary(){if(pineLastOperation==='validate')return 'Pine compiled successfully';try{const result=JSON.parse(pineOutput);if(result.sweep){const failed=(result.runs??[]).filter((run:any)=>run.status==='failed').length;return `${result.bars??0} bars · ${result.combinationCount??0} candidates · ${failed} failed · ${Number(result.executionMs??0).toFixed(1)} ms`}const summary=result.summary??{};const parts=[`${result.bars??0} bars`,`${result.tradeCount??0} trades`];if(summary.fees!==undefined)parts.push(`fees ${formatMoney(summary.fees,summary.feeCurrency)}`);if(summary.netProfit!==undefined)parts.push(`realized net ${formatMoney(summary.netProfit,summary.feeCurrency)}`);if(summary.openEntryFees>0&&summary.totalPnlAfterFees!==undefined)parts.push(`incl. open ${formatMoney(summary.totalPnlAfterFees,summary.feeCurrency)}`);if(result.executionMs!=null)parts.push(`${Number(result.executionMs).toFixed(1)} ms`);return parts.join(' · ')}catch{return pineOutput}}
 	function pineParameterLabel(run:any){return Object.entries(run.parameters??{}).map(([name,value])=>`${name}=${String(value)}`).join(' · ')}
@@ -57,6 +75,72 @@
 	function feePresetLabel(preset:FeePreset){const schedule=preset.feeSchedule;return `${schedule.name} · ${formatMoney(feePerContractSide(schedule),schedule.currency)}/contract/side`}
 	function scriptParameterValues(parameter:ScriptSweepParameter){const start=Number(parameter.start),end=Number(parameter.end),step=Math.abs(Number(parameter.step));if(![start,end,step].every(Number.isFinite)||step<=0||(parameter.kind==='Int'&&![start,end,step].every(Number.isInteger)))return undefined;const direction=end>=start?1:-1;const values:number[]=[];for(let value=start,index=0;index<17;value=start+direction*step*++index){if(direction>0?value>end+step*1e-9:value<end-step*1e-9)break;values.push(parameter.kind==='Int'?Math.round(value):Number(value.toPrecision(12)))}return values.length?values:undefined}
 	function buildScriptSweepPlan(script:ScriptStrategy){const dimensions=(script.sweepParameters??[]).filter(x=>x.enabled).map(parameter=>({parameter,values:scriptParameterValues(parameter)}));if(!dimensions.some(x=>(x.values?.length??0)>1))return {dimensions:[],error:'Add at least one input with multiple values.'};if(dimensions.some(x=>!x.values||x.values.length>16))return {dimensions:[],error:'Each input range must produce 1 to 16 valid values.'};const count=dimensions.reduce((total,x)=>total*(x.values?.length??0),1);if(count>32)return {dimensions:[],error:'Sweep ranges are limited to 32 combinations.'};return {dimensions:dimensions.map(x=>({parameter:x.parameter,values:x.values!})),error:''}}
+	function pineTopologyFromRows(rows:any[],status='running'):TopologySnapshot|undefined{
+		const dimensions=selectedScriptSweepPlan?.dimensions.filter(x=>x.parameter.kind!=='Lua')??[];
+		if(!dimensions.length||!pineSweepId)return undefined;
+		const axes=dimensions.map(({parameter,values})=>({path:parameter.name,values:[...values]}));
+		let combinations:(number[])[]=[[]];for(const dimension of dimensions)combinations=combinations.flatMap(prefix=>dimension.values.map(value=>[...prefix,value]));
+		const byIndex=new Map<number,any>(rows.map(row=>[Number(row.index),row]));
+		const runs=combinations.map((values,runIndex)=>{
+			const row=byIndex.get(runIndex);const failed=row?.status==='failed';const summary=row?.summary??{};
+			const metric=(value:unknown):number|null=>typeof value==='number'&&Number.isFinite(value)?value:null;
+			return {runIndex,runId:`${pineSweepId}:${runIndex}`,status:row?(failed?'failed':'completed'):'pending',skipped:false,parameters:Object.fromEntries(dimensions.map((dimension,index)=>[dimension.parameter.name,values[index]])),metrics:{grossPnl:metric(summary.grossPnlBeforeFees),netPnl:metric(summary.totalPnlAfterFees??summary.netProfit),fees:metric(summary.fees),maxDrawdown:metric(summary.maxDrawdownAfterFees??summary.maxDrawdownBeforePresetFees??summary.maxDrawdown),tradeCount:metric(row?.tradeCount),fillCount:null},error:typeof row?.error==='string'?row.error:null};
+		});
+		const completed=runs.filter(row=>row.status==='completed').length,failed=runs.filter(row=>row.status==='failed').length;
+		return {sweepId:pineSweepId,status,axes,runs,counts:{planned:runs.length,completed,failed,skipped:0,pending:runs.length-completed-failed}};
+	}
+	function persistPineSweepHistory(record:PineSweepHistory){
+		try{
+			const next=[record,...pineSweepHistory.filter(item=>item.id!==record.id)].slice(0,PINE_HISTORY_MAX);
+			while(next.length&&JSON.stringify(next).length>PINE_HISTORY_MAX_CHARS)next.pop();
+			if(!next.some(item=>item.id===record.id)){pineHistoryNotice='Pine sweep summary could not be stored: browser history storage is full.';return}
+			localStorage.setItem(PINE_HISTORY_KEY,JSON.stringify(next));pineSweepHistory=next;
+			pineHistorySelectionByStrategy={...pineHistorySelectionByStrategy,[record.strategyId]:record.id};try{localStorage.setItem(PINE_HISTORY_SELECTION_KEY,JSON.stringify(pineHistorySelectionByStrategy))}catch{}
+			pineHistoryNotice='Pine sweep summary stored in this browser.';
+		}catch{pineHistoryNotice='Pine sweep summary could not be stored: browser history storage is full or unavailable.'}
+	}
+	function savePineSweepHistory(selected:ScriptStrategy,status:string){
+		try{
+			const snapshot=pineTopologySnapshot,context=pineSweepContext;
+			if(!snapshot||!context)return;
+			const timestamp=(value:number|undefined)=>{if(value===undefined||!Number.isFinite(value))return null;const date=new Date(value);return Number.isNaN(date.getTime())?String(value):date.toISOString()};
+			const enabledRanges=context.dimensions.map(({parameter,values})=>({name:parameter.name,kind:parameter.kind,start:parameter.start,end:parameter.end,step:parameter.step,values:[...values]}));
+			const record:PineSweepHistory={id:`${selected.id}:${snapshot.sweepId}`,strategyId:selected.id,strategyName:selected.name,source:selected.source,sweepId:snapshot.sweepId,storedAt:new Date().toISOString(),status,enabledRanges,snapshot,feeSchedule:context.feeSchedule,dataset:{symbol:context.symbol,timeframe:context.timeframe,barKind:context.barKind,barCount:context.time.length,startTime:timestamp(context.time[0]),endTime:timestamp(context.time.at(-1))}};
+			persistPineSweepHistory(record);
+		}catch{pineHistoryNotice='Pine sweep summary could not be stored: browser history storage is full or unavailable.'}
+	}
+	const isRecord=(value:unknown):value is Record<string,any>=>!!value&&typeof value==='object'&&!Array.isArray(value);
+	const isNonEmptyString=(value:unknown):value is string=>typeof value==='string'&&value.trim().length>0;
+	const isFiniteNumber=(value:unknown):value is number=>typeof value==='number'&&Number.isFinite(value);
+	const isNullableMetric=(value:unknown)=>value===null||isFiniteNumber(value);
+	function isFeeSchedule(value:unknown):value is FeeSchedule{return isRecord(value)&&isNonEmptyString(value.name)&&isNonEmptyString(value.currency)&&['commissionPerContract','exchangePerContract','clearingPerContract','regulatoryPerContract','miscPerContract'].every(key=>isFiniteNumber(value[key])&&value[key]>=0)}
+	function isTopologySnapshot(value:unknown):value is TopologySnapshot{
+		if(!isRecord(value)||!isNonEmptyString(value.sweepId)||!isNonEmptyString(value.status)||!Array.isArray(value.axes)||!Array.isArray(value.runs)||!isRecord(value.counts))return false;
+		const axesValid=value.axes.every((axis:any)=>isRecord(axis)&&isNonEmptyString(axis.path)&&Array.isArray(axis.values)&&axis.values.every((item:unknown)=>item===null||typeof item==='string'||typeof item==='boolean'||isFiniteNumber(item)));
+		const metricNames=['grossPnl','netPnl','fees','maxDrawdown','tradeCount','fillCount'];
+		const runsValid=value.runs.every((run:any)=>isRecord(run)&&Number.isInteger(run.runIndex)&&run.runIndex>=0&&isNonEmptyString(run.runId)&&isNonEmptyString(run.status)&&typeof run.skipped==='boolean'&&isRecord(run.parameters)&&Object.values(run.parameters).every((item:unknown)=>item===null||typeof item==='string'||typeof item==='boolean'||isFiniteNumber(item))&&isRecord(run.metrics)&&metricNames.every(key=>isNullableMetric(run.metrics[key]))&&['tradeCount','fillCount'].every(key=>run.metrics[key]===null||(Number.isInteger(run.metrics[key])&&run.metrics[key]>=0))&&(run.error===null||typeof run.error==='string'));
+		const countNames=['planned','completed','failed','skipped','pending'];
+		const countsValid=countNames.every(key=>Number.isInteger(value.counts[key])&&value.counts[key]>=0);
+		return axesValid&&runsValid&&countsValid;
+	}
+	function isPineSweepHistory(value:unknown):value is PineSweepHistory{
+		if(!isRecord(value)||!['id','strategyId','strategyName','source','sweepId','storedAt','status'].every(key=>isNonEmptyString(value[key])))return false;
+		if(!Array.isArray(value.enabledRanges)||!value.enabledRanges.every((range:any)=>isRecord(range)&&isNonEmptyString(range.name)&&isNonEmptyString(range.kind)&&typeof range.start==='string'&&typeof range.end==='string'&&typeof range.step==='string'&&Array.isArray(range.values)&&range.values.every((item:unknown)=>typeof item==='string'||isFiniteNumber(item))))return false;
+		if(!isTopologySnapshot(value.snapshot)||!isFeeSchedule(value.feeSchedule)||!isRecord(value.dataset))return false;
+		const dataset=value.dataset;
+		return isNonEmptyString(dataset.symbol)&&isNonEmptyString(dataset.timeframe)&&isNonEmptyString(dataset.barKind)&&Number.isInteger(dataset.barCount)&&dataset.barCount>=0&&(dataset.startTime===null||typeof dataset.startTime==='string')&&(dataset.endTime===null||typeof dataset.endTime==='string');
+	}
+	function loadPineSweepHistory(){
+		try{
+			const raw=localStorage.getItem(PINE_HISTORY_KEY)||'[]';
+			if(raw.length>PINE_HISTORY_MAX_CHARS){pineSweepHistory=[];pineHistoryNotice='Some stored Pine summaries could not be restored because browser history storage is full.'}
+			else{
+				const value=JSON.parse(raw);const valid=Array.isArray(value)?value.filter(isPineSweepHistory):[];
+				pineSweepHistory=[];for(const item of valid.slice(0,PINE_HISTORY_MAX)){const next=[...pineSweepHistory,item];if(JSON.stringify(next).length>PINE_HISTORY_MAX_CHARS){pineHistoryNotice='Some stored Pine summaries could not be restored because browser history storage is full.';break}pineSweepHistory=next}
+			}
+		}catch{pineSweepHistory=[]}
+		try{const selected=JSON.parse(localStorage.getItem(PINE_HISTORY_SELECTION_KEY)||'{}');if(selected&&typeof selected==='object'&&!Array.isArray(selected))pineHistorySelectionByStrategy=Object.fromEntries(Object.entries(selected).filter(([strategyId,id])=>typeof strategyId==='string'&&typeof id==='string'&&pineSweepHistory.some(item=>item.strategyId===strategyId&&item.id===id))) as Record<string,string>}catch{pineHistorySelectionByStrategy={}}
+	}
 	function scriptDefaultParameters(script:ScriptStrategy){return Object.fromEntries((script.sweepParameters??[]).filter(x=>x.kind==='Lua'&&Number.isFinite(Number(x.defaultValue))).map(x=>[x.name,Number(x.defaultValue)]))}
  const seriesKey=(x:Series)=>`${x.input}:${x.bar_type.kind}:${x.bar_type.value}:${x.candle_mode}`;
  const seriesLabel=(x:Series,value=x.bar_type.value)=>`${x.input==='raw_ticks'?'Raw ticks':'Server bars'} · ${value} ${x.bar_type.kind}${value===1?'':'s'} · ${x.candle_mode==='standard'?'OHLC':'Heikin Ashi'}`;
@@ -108,7 +192,15 @@
 		if(!selected||selected.mode!=='pine'){pineError='Select a saved Pine strategy first.';return}
 		if((operation==='run'||operation==='sweep')&&!selectedPineFeePreset){pineError='Choose a fee schedule preset before running Pine.';return}
 		if(operation==='sweep'&&(!selectedScriptSweepPlan?.dimensions.length||selectedScriptSweepPlan.error)){pineError=selectedScriptSweepPlan?.error||'Configure Pine sweep inputs first.';return}
-		pineError='';pineOutput='';pineLastOperation=operation;pineBusy=true;
+		pineError='';pineOutput='';pineLastOperation=operation;pineBusy=true;pineProgress=[];
+		if(operation==='sweep'){
+			pineHistoryNotice='';selectPineHistory('');pineSweepContext=undefined;
+			pineSweepId=`pine:${selected.id}:${Date.now()}`;
+			pineTopologySourceId=selected.id;
+			pineTopologySnapshot=pineTopologyFromRows([], 'running');
+			const dimensions=selectedScriptSweepPlan?.dimensions??[];
+			pineSweepContext={time:candles.map(bar=>{const label=chartTimestampLabels.get(Number(bar.time));return label?Date.parse(label):Number(bar.time)*1000}),feeSchedule:selectedPineFeePreset!.feeSchedule,dimensions,symbol,timeframe,barKind:barType};
+		}
 		let worker:Worker|undefined;let timeout=0;
 		try{
 			const bars=operation==='run'||operation==='sweep'?selectedPineBars():undefined;
@@ -117,18 +209,30 @@
 			worker=new Worker('/pinewasm/strategy-worker.js',{type:'module'});
 			const result=await new Promise<any>((resolve,reject)=>{
 				timeout=window.setTimeout(()=>{worker?.terminate();reject(new Error('PineWASM exceeded the 30 second worker limit and was stopped.'))},30000);
-				worker!.onmessage=(event:MessageEvent)=>resolve(event.data);
+				worker!.onmessage=(event:MessageEvent)=>{
+					const message=event.data;
+					if(message?.sweepProgress){
+						const row=message.run;
+						if(row&&Number.isInteger(row.index)){
+							pineProgress=[...pineProgress.filter(item=>item.index!==row.index),row].sort((a,b)=>a.index-b.index);
+							pineTopologySnapshot=pineTopologyFromRows(pineProgress,'running');
+						}
+						return;
+					}
+					resolve(message);
+				};
 				worker!.onerror=(event:ErrorEvent)=>reject(new Error(event.message||'PineWASM worker failed to load.'));
 				worker!.postMessage({operation,source:selected.source,bars,feeSchedule,sweepDimensions});
 			});
-			if(!result?.ok){pineError=result?.error||'Pine compilation failed.';const details={diagnostics:result?.diagnostics,runtimeErrors:result?.runtimeErrors};if(details.diagnostics?.length||details.runtimeErrors?.length)pineOutput=JSON.stringify(details,(_key,value)=>typeof value==='bigint'?value.toString():value,2);return}
+			if(!result?.ok){pineError=result?.error||'Pine compilation failed.';if(operation==='sweep'){pineTopologySnapshot=pineTopologyFromRows(pineProgress,'failed');savePineSweepHistory(selected,'failed')}const details={diagnostics:result?.diagnostics,runtimeErrors:result?.runtimeErrors};if(details.diagnostics?.length||details.runtimeErrors?.length)pineOutput=JSON.stringify(details,(_key,value)=>typeof value==='bigint'?value.toString():value,2);return}
+			if(operation==='sweep'&&result.sweep){pineProgress=Array.isArray(result.runs)?result.runs:pineProgress;pineTopologySnapshot=pineTopologyFromRows(pineProgress,'complete');savePineSweepHistory(selected,'complete')}
 			pineOutput=JSON.stringify(result,(_key,value)=>typeof value==='bigint'?value.toString():value,2);
-		}catch(e){pineError=e instanceof Error?e.message:'Unable to run PineWASM strategy.'}
+		}catch(e){pineError=e instanceof Error?e.message:'Unable to run PineWASM strategy.';if(operation==='sweep'){pineTopologySnapshot=pineTopologyFromRows(pineProgress,'failed');savePineSweepHistory(selected,'failed')}}
 		finally{window.clearTimeout(timeout);worker?.terminate();pineBusy=false}
 	}
 	async function openTools(view:'new'|'load'='new'){strategyBuilderView=view;showTools=true;await tick();if(toolsDialog&&!toolsDialog.open)toolsDialog.showModal()}
-	function chooseNativeStrategy(sweep:Sweep){selectedScriptStrategy=undefined;pineError='';pineOutput='';strategySweepId=sweep.id;closeTools()}
-	function chooseScriptStrategy(script:ScriptStrategy){selectedScriptStrategy=script;pineError='';pineOutput='';if(script.mode==='lua')strategySweepId=script.contextSweepId;closeTools()}
+	function chooseNativeStrategy(sweep:Sweep){if(pineBusy)return;selectedScriptStrategy=undefined;pineError='';pineOutput='';strategySweepId=sweep.id;closeTools()}
+	function chooseScriptStrategy(script:ScriptStrategy){if(pineBusy)return;if(selectedScriptStrategy?.id!==script.id){pineProgress=[];pineTopologySnapshot=undefined;pineSweepId='';pineTopologySourceId=''}if(script.mode==='pine'){const storedId=pineHistorySelectionByStrategy[script.id];const valid=storedId&&pineSweepHistory.some(item=>item.strategyId===script.id&&item.id===storedId);if(!valid){const newest=pineSweepHistory.find(item=>item.strategyId===script.id);pineHistorySelectionByStrategy={...pineHistorySelectionByStrategy,[script.id]:newest?.id??''};try{localStorage.setItem(PINE_HISTORY_SELECTION_KEY,JSON.stringify(pineHistorySelectionByStrategy))}catch{}}}selectedScriptStrategy=script;pineError='';pineOutput='';if(script.mode==='lua')strategySweepId=script.contextSweepId;closeTools()}
 	async function useCreatedNativeStrategy(sweep:Sweep){await refreshStrategy();selectedScriptStrategy=undefined;strategySweepId=sweep.id;pineError='';pineOutput='';closeTools()}
 	function setScriptContext(contextId:string){if(selectedScriptStrategy){const selected=selectedScriptStrategy;const updated={...selected,contextSweepId:contextId};selectedScriptStrategy=updated;try{const key='midas.strategy-scripts.v1';const stored=JSON.parse(localStorage.getItem(key)||'[]');if(Array.isArray(stored))localStorage.setItem(key,JSON.stringify(stored.map((item)=>item?.id===selected.id?updated:item)))}catch{/* The current selection remains usable even when browser storage is unavailable. */}}}
 	async function discoverCache(){const requestId=++catalogRequest;catalogError='';try{const response=await fetchStoredCachePage(fetch,'/api/chart-cache',()=>requestId===catalogRequest);if(requestId!==catalogRequest||!response)return;const result=await readJson<Catalog>(response);if(requestId!==catalogRequest)return;catalog=result.datasets??[];catalogWarnings=result.warnings??[];if(!catalog.some(d=>d.id===cacheDatasetId)){cacheDatasetId=catalog[0]?.id??''}syncSeries(cacheDatasetId)}catch(e){if(requestId===catalogRequest){catalog=[];catalogError=e instanceof Error?e.message:'Unable to read stored chart datasets.'}}}
@@ -144,11 +248,14 @@
  function loadFile(e:Event){const f=(e.currentTarget as HTMLInputElement).files?.[0];if(f)ingest(f)}
  function closeTools(){if(toolsDialog?.open)toolsDialog.close();showTools=false}
  async function openAnalysis(){showAnalysis=true;await tick();if(analysisDialog&&!analysisDialog.open)analysisDialog.showModal()}
+ async function openTopology(){topologyMounted=true;showTopology=true;await tick();if(topologyDialog&&!topologyDialog.open)topologyDialog.showModal()}
+	function selectPineHistory(value:string){const strategyId=selectedScriptStrategy?.id;if(!strategyId)return;pineHistorySelectionByStrategy={...pineHistorySelectionByStrategy,[strategyId]:value};try{localStorage.setItem(PINE_HISTORY_SELECTION_KEY,JSON.stringify(pineHistorySelectionByStrategy))}catch{}}
+ async function openReplayCandidate(jobId:string,runId:string){selectedHistoryJobId=jobId;selectedReplayRunId=runId;showTopology=false;topologyDialog?.close();await openAnalysis()}
  function closeAnalysis(){if(analysisDialog?.open)analysisDialog.close();showAnalysis=false}
  function save(){saved=[{id:Date.now(),name:configName.trim()||'Untitled workspace',symbol,timeframe,barType,strategy,ha:heikin,updated:new Date().toLocaleDateString()},...saved];localStorage.setItem('midas-research-configs',JSON.stringify(saved));toast='Workspace saved on this device';setTimeout(()=>toast='',2200)}
  function restore(x:Saved){invalidateLive();source='Upload CSV';liveBars=[];liveError='';liveUpdatedAt=0;chartTimestampLabels=new Map();cacheRequest++;cacheLoading=false;configName=x.name;symbol=x.symbol;timeframe=x.timeframe;barType=x.barType;strategy=x.strategy;heikin=x.ha;raw=[];csvName='';cacheStatus='';cacheError='';restoredWithoutData=true;toast='Loaded settings; data must be selected again';setTimeout(()=>toast='',2600)}
  function removeSaved(id:number){saved=saved.filter(x=>x.id!==id);localStorage.setItem('midas-research-configs',JSON.stringify(saved))}
- onMount(()=>{try{saved=JSON.parse(localStorage.getItem('midas-research-configs')||'[]')}catch{saved=[]}void discoverCache();void refreshStrategy();strategyPoll=window.setInterval(()=>{if(activeJob)void pollStrategy()},1300);livePoll=window.setInterval(()=>{liveNow=Date.now();if(source==='Live engine')void refreshLive()},2000);const ro=new ResizeObserver(()=>chart?.applyOptions({}));if(chartEl)ro.observe(chartEl);return()=>{window.clearInterval(strategyPoll);window.clearInterval(livePoll);invalidateLive();ro.disconnect();chart?.remove()}}); $: if(chartEl && candles) draw();
+ onMount(()=>{try{saved=JSON.parse(localStorage.getItem('midas-research-configs')||'[]')}catch{saved=[]}loadPineSweepHistory();void discoverCache();void refreshStrategy();strategyPoll=window.setInterval(()=>{if(activeJob)void pollStrategy()},1300);livePoll=window.setInterval(()=>{liveNow=Date.now();if(source==='Live engine')void refreshLive()},2000);const ro=new ResizeObserver(()=>chart?.applyOptions({}));if(chartEl)ro.observe(chartEl);return()=>{window.clearInterval(strategyPoll);window.clearInterval(livePoll);invalidateLive();ro.disconnect();chart?.remove()}}); $: if(chartEl && candles) draw();
 </script>
 <div class="shell">
 	<aside class="rail" aria-label="Workspace tools">
@@ -297,9 +404,10 @@
 				{:else}
 					<div class="empty-panel">Completed runs for the selected strategy will appear here.</div>
 				{/if}
-				{#if selectedScriptStrategy?.mode === 'pine' && (pineOutput || pineError)}<section class="pine-result-panel"><div class="kicker">PINE · WEBASSEMBLY</div>{#if pineError}<p class="error">{pineError}</p>{/if}{#if pineOutput}{#if pineResult?.sweep}<div class="pine-sweep-table"><table><thead><tr><th>Inputs</th><th>Status</th><th>Net after fees</th><th>Trades</th><th>Time</th></tr></thead><tbody>{#each pineResult.runs as run (run.index)}<tr><td>{pineParameterLabel(run)}</td><td>{run.status ?? 'complete'}{#if run.error}<small>{run.error}</small>{/if}</td><td>{pineRunNet(run)}</td><td>{run.tradeCount ?? '—'}</td><td>{Number(run.executionMs ?? 0).toFixed(1)} ms</td></tr>{/each}</tbody></table></div><details class="pine-json"><summary>Raw candidate data</summary><pre>{pineOutput}</pre></details>{:else}<pre>{pineOutput}</pre>{/if}{/if}</section>{/if}
+				{#if selectedScriptStrategy?.mode === 'pine' && (pineOutput || pineError)}<section class="pine-result-panel"><div class="kicker">PINE · WEBASSEMBLY</div>{#if pineError}<p class="error">{pineError}</p>{/if}{#if pineHistoryNotice}<small class="pine-history-notice">{pineHistoryNotice}</small>{/if}{#if pineOutput}{#if pineResult?.sweep}<div class="pine-sweep-table"><table><thead><tr><th>Inputs</th><th>Status</th><th>Net after fees</th><th>Trades</th><th>Time</th></tr></thead><tbody>{#each pineResult.runs as run (run.index)}<tr><td>{pineParameterLabel(run)}</td><td>{run.status ?? 'complete'}{#if run.error}<small>{run.error}</small>{/if}</td><td>{pineRunNet(run)}</td><td>{run.tradeCount ?? '—'}</td><td>{Number(run.executionMs ?? 0).toFixed(1)} ms</td></tr>{/each}</tbody></table></div><details class="pine-json"><summary>Raw candidate data</summary><pre>{pineOutput}</pre></details>{:else}<pre>{pineOutput}</pre>{/if}{/if}</section>{/if}
 				{#if strategyActionError}<small class="error">{strategyActionError}</small>{/if}
 				{#if activeJob}<div class="side-job"><span>{activeJob.operation === 'run' || activeJob.operation === 'lua-run' ? 'Replay' : activeJob.operation === 'validate' || activeJob.operation === 'lua-validate' ? 'Validation' : 'Ranking'}</span><b>{activeJob.status}</b></div>{/if}
+				<button class="btn secondary side-action" type="button" onclick={openTopology} disabled={!topologyAvailable}><BarChart3 size={14}/>Sweep topology</button>
 				<button class="btn secondary side-action" type="button" onclick={openAnalysis} disabled={!displayRun && !historyJobs.length}><BarChart3 size={14}/>Job history and analysis{#if historyJobs.length}<span class="count">{historyJobs.length}</span>{/if}</button>
 			</div>
 		</aside>
@@ -310,6 +418,17 @@
 		<header class="modal-head"><div><div class="kicker">MARKET SOURCE</div><h2 id="provider-title">Provider stream controls</h2></div><button class="icon modal-close" type="button" aria-label="Close provider controls" onclick={closeProviderDialog}>×</button></header>
 		<div class="modal-body">{#if source === 'Provider snapshot'}<StandaloneMarketSource on:snapshot={showProviderSnapshot} on:state={showProviderState}/>{/if}</div>
 	</dialog>
+	<dialog bind:this={topologyDialog} class="modal-card topology-card" aria-labelledby="topology-title" onclose={() => { showTopology = false; topologyMounted = false; }}>
+		<header class="modal-head"><div><div class="kicker">SWEEP CANDIDATES</div><h2 id="topology-title">Sweep topology</h2></div><button class="icon modal-close" type="button" aria-label="Close sweep topology" onclick={() => topologyDialog?.close()}>×</button></header>
+		{#if topologyMounted}
+			{#if selectedScriptStrategy?.mode==='pine'}
+				<div class="pine-history-picker"><label for="pine-history-select">Pine sweep view</label><select id="pine-history-select" value={selectedPineHistoryId} onchange={(event)=>selectPineHistory((event.currentTarget as HTMLSelectElement).value)}><option value="">Current / live sweep</option>{#each pineSweepHistory.filter(item=>item.strategyId===selectedScriptStrategy?.id) as item (item.id)}<option value={item.id}>{new Date(item.storedAt).toLocaleString()} · {item.status} · {item.snapshot.counts.planned} candidates</option>{/each}</select>
+					{#if selectedPineHistory}<small>{selectedPineHistory.dataset.symbol} · {selectedPineHistory.dataset.timeframe} · {selectedPineHistory.dataset.barKind} · {selectedPineHistory.dataset.barCount.toLocaleString()} bars · {selectedPineHistory.dataset.startTime??'start unavailable'} – {selectedPineHistory.dataset.endTime??'end unavailable'} · Fees: {selectedPineHistory.feeSchedule.name}</small>{:else if pineHistoryNotice}<small>{pineHistoryNotice}</small>{:else}<small>Current view follows the active Pine sweep. Completed summaries are stored in this browser.</small>{/if}
+				</div>
+			{/if}
+			<div class="topology-body"><SweepTopology3D jobId={topologyJobId} snapshot={displayedPineTopology} onOpenReplay={openReplayCandidate}/></div>
+		{/if}
+	</dialog>
 	{#if showTools}
 			<dialog bind:this={toolsDialog} class="modal-card" aria-labelledby="tools-title" onclose={() => showTools = false}>
 				<header class="modal-head"><div><div class="kicker">STRATEGY WORKSPACE</div><h2 id="tools-title">Strategy builder</h2></div><button class="icon modal-close" type="button" aria-label="Close strategy builder" onclick={closeTools}>×</button></header>
@@ -319,7 +438,7 @@
 	{#if showAnalysis}
 			<dialog bind:this={analysisDialog} class="modal-card analysis-card" aria-labelledby="analysis-title" onclose={() => showAnalysis = false}>
 				<header class="modal-head"><div><div class="kicker">REPLAY OUTPUT</div><h2 id="analysis-title">Job history and analysis</h2></div><button class="icon modal-close" type="button" aria-label="Close analysis" onclick={closeAnalysis}>×</button></header>
-				<div class="modal-body">{#if historyJobs.length}<div class="label">Persisted job history · {historyJobs.length.toLocaleString()} available</div><div class="select-box"><select bind:value={selectedHistoryJobId} aria-label="Persisted validation, replay or ranking job">{#each historyJobs as job (job.id)}<option value={job.id}>{job.operation} · {job.status} · {job.sweepId} · {new Date(job.updatedAt).toLocaleString()} · {job.id.slice(0,8)}</option>{/each}</select><ChevronDown size={13}/></div>{/if}{#if selectedHistoryJob}<div class="strategy-result"><div class="result-head"><b>{selectedHistoryJob.operation} job</b><span class="job-state {selectedHistoryJob.status}">{selectedHistoryJob.status}</span></div><small>{selectedHistoryJob.sweepId} · {new Date(selectedHistoryJob.updatedAt).toLocaleString()} · {selectedHistoryJob.id}</small>{#if selectedHistoryJob.error}<pre class="job-error">{selectedHistoryJob.error}</pre>{:else if selectedHistoryJob.result}<pre>{strategyResultText(selectedHistoryJob)}</pre>{:else if selectedHistoryJob.progress}<pre>{JSON.stringify(selectedHistoryJob.progress,null,2)}</pre>{/if}</div>{/if}{#if selectedHistoryJob?.operation==='rank' && selectedHistoryJob.status==='complete'}<StrategyCandidateImport jobId={selectedHistoryJob.id}/>{/if}{#if displayRun}<section class="panel replay-results"><div class="kicker">REPLAY ANALYSIS</div><h2>Strategy results</h2><ReplayResults jobId={displayRun.id}/>{#if displayRun.operation==='run'||(displayRun.operation==='lua-run'&&(displayRun.sweepParameterCount??0)>=1)}<SweepHeatmap jobId={displayRun.id}/>{/if}</section>{/if}</div>
+				<div class="modal-body">{#if historyJobs.length}<div class="label">Persisted job history · {historyJobs.length.toLocaleString()} available</div><div class="select-box"><select bind:value={selectedHistoryJobId} onchange={() => selectedReplayRunId = ''} aria-label="Persisted validation, replay or ranking job">{#each historyJobs as job (job.id)}<option value={job.id}>{job.operation} · {job.status} · {job.sweepId} · {new Date(job.updatedAt).toLocaleString()} · {job.id.slice(0,8)}</option>{/each}</select><ChevronDown size={13}/></div>{/if}{#if selectedHistoryJob}<div class="strategy-result"><div class="result-head"><b>{selectedHistoryJob.operation} job</b><span class="job-state {selectedHistoryJob.status}">{selectedHistoryJob.status}</span></div><small>{selectedHistoryJob.sweepId} · {new Date(selectedHistoryJob.updatedAt).toLocaleString()} · {selectedHistoryJob.id}</small>{#if selectedHistoryJob.error}<pre class="job-error">{selectedHistoryJob.error}</pre>{:else if selectedHistoryJob.result}<pre>{strategyResultText(selectedHistoryJob)}</pre>{:else if selectedHistoryJob.progress}<pre>{JSON.stringify(selectedHistoryJob.progress,null,2)}</pre>{/if}</div>{/if}{#if selectedHistoryJob?.operation==='rank' && selectedHistoryJob.status==='complete'}<StrategyCandidateImport jobId={selectedHistoryJob.id}/>{/if}{#if displayRun}<section class="panel replay-results"><div class="kicker">REPLAY ANALYSIS</div><h2>Strategy results</h2><ReplayResults jobId={displayRun.id} initialRunId={selectedReplayRunId}/>{#if displayRun.operation==='run'||(displayRun.operation==='lua-run'&&(displayRun.sweepParameterCount??0)>=1)}<SweepHeatmap jobId={displayRun.id}/>{/if}</section>{/if}</div>
 			</dialog>
 	{/if}
 	{#if toast}<div class="toast">{toast}</div>{/if}
@@ -413,6 +532,7 @@
 .pine-sweep-table td small { display: block; max-width: 180px; overflow: hidden; color: #a74f42; text-overflow: ellipsis; }
 .pine-json { margin-top: 7px; color: #777468; font-size: 9px; }
 .pine-result-panel p { margin: 6px 0 0; font-size: 10px; }
+.pine-history-notice { display: block; margin-top: 5px; color: #648471; font-size: 10px; }
 .side-job { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 9px 10px; border: 1px solid #ece9e0; border-radius: 8px; color: #827a66; font-size: 10px; text-transform: capitalize; }
 .side-job b { color: #55725e; }
 .setup { min-width: 0; }
@@ -456,6 +576,12 @@
 .icon { display: grid; place-items: center; border: 0; background: transparent; color: inherit; }
 .toast { position: fixed; z-index: 80; right: 24px; bottom: 22px; padding: 11px 15px; border-radius: 9px; background: #2d332b; color: #fff; font-size: 11px; box-shadow: 0 6px 24px #0002; }
 .modal-card { position: fixed; inset: 0; width: min(1040px, calc(100vw - 36px)); max-height: calc(100dvh - 36px); min-height: 0; flex-direction: column; overflow: hidden; margin: auto; padding: 0; border: 1px solid #e8e5dc; border-radius: 14px; background: #fbfaf7; color: inherit; box-shadow: 0 18px 60px #161a1740; }
+.topology-card { width: min(1180px, calc(100vw - 28px)); height: min(840px, calc(100dvh - 28px)); }
+.pine-history-picker { display: grid; grid-template-columns: auto minmax(220px, 1fr); gap: 5px 12px; align-items: center; padding: 10px 14px 0; color: #777468; font-size: 11px; }
+.pine-history-picker label { font-weight: 650; }
+.pine-history-picker select { min-width: 0; border: 1px solid #ddd8cc; border-radius: 5px; background: #fffefa; padding: 7px 9px; color: #4f4b41; font: inherit; }
+.pine-history-picker small { grid-column: 1 / -1; overflow-wrap: anywhere; color: #817b6f; font-size: 10px; line-height: 1.45; }
+.topology-body { min-height: 0; flex: 1 1 auto; overflow: auto; padding: 12px; }
 .modal-card[open] { display: flex; }
 .modal-card::backdrop { background: #24292070; }
 .provider-card { width: min(980px, calc(100vw - 36px)); }
@@ -526,6 +652,8 @@
   .results-sidebar { width: min(320px, calc(100vw - 64px)); }
   .saved { top: 6px; right: 6px; width: calc(100% - 12px); max-height: calc(100dvh - 12px); }
   .modal-card { max-height: calc(100dvh - 12px); border-radius: 10px; }
+  .topology-card { width: calc(100vw - 12px); height: calc(100dvh - 12px); max-height: calc(100dvh - 12px); }
+  .topology-body { padding: 7px; }
   .modal-head { padding: 10px 12px; }
   .modal-body { padding: 10px 12px 14px; }
 }

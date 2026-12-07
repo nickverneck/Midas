@@ -2577,6 +2577,158 @@ mod tests {
             );
         }
 
+        let hma_reference_output = reference_output.join("hma");
+        let hma_prepared_output = prepared_output.join("hma");
+        let mut hma_reference_spec = reference_spec.clone();
+        hma_reference_spec.sweep_id = "prepared-volume-hma-reference".to_string();
+        hma_reference_spec.name = "Volume HMA · batch reference".to_string();
+        hma_reference_spec.base_strategy.native_strategy =
+            crate::strategy::NativeStrategyKind::HmaCross;
+        hma_reference_spec
+            .base_strategy
+            .native_hma_cross
+            .fast_length = 3;
+        hma_reference_spec
+            .base_strategy
+            .native_hma_cross
+            .slow_length = 8;
+        hma_reference_spec.parameters = vec![
+            crate::tradovate::replay::ReplaySweepParameter {
+                path: "native_hma_cross.fast_length".to_string(),
+                values: vec![json!(3), json!(5)],
+            },
+            crate::tradovate::replay::ReplaySweepParameter {
+                path: "native_hma_cross.slow_length".to_string(),
+                values: vec![json!(8)],
+            },
+            crate::tradovate::replay::ReplaySweepParameter {
+                path: "native_hma_cross.stop_loss_ticks".to_string(),
+                values: vec![json!(0), json!(100)],
+            },
+            crate::tradovate::replay::ReplaySweepParameter {
+                path: "native_hma_cross.take_profit_ticks".to_string(),
+                values: vec![json!(0), json!(4)],
+            },
+            crate::tradovate::replay::ReplaySweepParameter {
+                path: "native_hma_cross.use_trailing_stop".to_string(),
+                values: vec![json!(false), json!(true)],
+            },
+        ];
+        hma_reference_spec.max_runs = 16;
+        hma_reference_spec.output_dir = hma_reference_output.clone();
+        let hma_reference_spec_path = cache_root.join("reference-hma-sweep.json");
+        hma_reference_spec
+            .save(&hma_reference_spec_path)
+            .expect("save HMA reference sweep");
+
+        let mut hma_prepared_spec = hma_reference_spec;
+        hma_prepared_spec.sweep_id = "prepared-volume-hma-kernel".to_string();
+        hma_prepared_spec.name = "Volume HMA · prepared kernel".to_string();
+        hma_prepared_spec.execution_mode = ReplaySweepExecutionMode::PreparedCpu;
+        hma_prepared_spec.output_dir = hma_prepared_output.clone();
+        let hma_prepared_spec_path = cache_root.join("prepared-hma-sweep.json");
+        hma_prepared_spec
+            .save(&hma_prepared_spec_path)
+            .expect("save prepared HMA sweep");
+
+        let hma_reference = run_replay_sweep_with_interrupt(
+            &config,
+            &hma_reference_spec_path,
+            true,
+            false,
+            false,
+            None,
+            Some(crate::broker::ReplayEvaluatorMode::Streaming),
+            Box::pin(futures_util::future::pending()),
+            None,
+        )
+        .await
+        .expect("batch reference volume HMA sweep");
+        let hma_prepared = run_replay_sweep_with_interrupt(
+            &config,
+            &hma_prepared_spec_path,
+            true,
+            false,
+            false,
+            None,
+            Some(crate::broker::ReplayEvaluatorMode::Streaming),
+            Box::pin(futures_util::future::pending()),
+            None,
+        )
+        .await
+        .expect("prepared volume HMA sweep");
+        assert_eq!(hma_reference.completed_count, 16);
+        assert_eq!(hma_reference.failed_count, 0);
+        assert_eq!(hma_prepared.completed_count, 16);
+        assert_eq!(hma_prepared.failed_count, 0);
+        assert!(
+            hma_reference
+                .runs
+                .iter()
+                .all(|run| { run.execution_backend.as_deref() == Some("batch_cpu_reference") })
+        );
+        assert!(
+            hma_prepared
+                .runs
+                .iter()
+                .all(|run| { run.execution_backend.as_deref() == Some("prepared_cpu") })
+        );
+
+        for (reference_run, prepared_run) in hma_reference.runs.iter().zip(&hma_prepared.runs) {
+            assert_eq!(reference_run.run_index, prepared_run.run_index);
+            assert_eq!(reference_run.status, "completed");
+            assert_eq!(prepared_run.status, "completed");
+            let reference_path = reference_run
+                .result_path
+                .as_ref()
+                .expect("HMA reference result");
+            let prepared_path = prepared_run
+                .result_path
+                .as_ref()
+                .expect("prepared HMA result");
+            let reference_document: Value =
+                serde_json::from_slice(&fs::read(reference_path).expect("read HMA reference"))
+                    .expect("parse HMA reference result");
+            let prepared_document: Value =
+                serde_json::from_slice(&fs::read(prepared_path).expect("read prepared HMA"))
+                    .expect("parse prepared HMA result");
+            assert_eq!(
+                reference_document["summary"], prepared_document["summary"],
+                "HMA summary differs for candidate {}",
+                reference_run.run_index
+            );
+            assert_eq!(
+                reference_document["fee_scenarios"], prepared_document["fee_scenarios"],
+                "HMA fee scenarios differ for candidate {}",
+                reference_run.run_index
+            );
+            assert_eq!(
+                reference_document["trade_excursions"], prepared_document["trade_excursions"],
+                "HMA trade excursions differ for candidate {}",
+                reference_run.run_index
+            );
+            let mut reference_fills = reference_document["ledger"]["fills"].clone();
+            let mut prepared_fills = prepared_document["ledger"]["fills"].clone();
+            let trailing_enabled = prepared_document["sweep"]["resolved_strategy"]
+                ["native_hma_cross"]["use_trailing_stop"]
+                .as_bool()
+                .unwrap_or(false);
+            if trailing_enabled {
+                for fills in [&mut reference_fills, &mut prepared_fills] {
+                    for fill in fills.as_array_mut().expect("HMA fills array") {
+                        fill.as_object_mut()
+                            .expect("HMA fill object")
+                            .remove("lifecycle_sequence");
+                    }
+                }
+            }
+            assert_eq!(
+                reference_fills, prepared_fills,
+                "HMA fills differ for candidate {}",
+                reference_run.run_index
+            );
+        }
+
         let _ = fs::remove_dir_all(cache_root);
         let _ = fs::remove_dir_all(reference_output);
         let _ = fs::remove_dir_all(prepared_output);

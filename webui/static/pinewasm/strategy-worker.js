@@ -158,6 +158,7 @@ self.onmessage = async (event) => {
 			} catch (error) {
 				runs.push({ index, parameters, status: 'failed', error: error instanceof Error ? error.message : String(error), executionMs: performance.now() - runStartedAt });
 			}
+			self.postMessage({ ok: true, sweepProgress: true, run: runs[runs.length - 1] });
 		}
 		self.postMessage({ ok: true, sweep: true, bars: bars.close.length, combinationCount, runs, executionMs: performance.now() - executionStartedAt });
 	} catch (error) {

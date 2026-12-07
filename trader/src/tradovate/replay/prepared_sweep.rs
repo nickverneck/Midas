@@ -788,7 +788,7 @@ impl PreparedEmaSweepInputs {
                 && !server_volume_bars)
         {
             return Err(
-                "prepared kernel requires cached server bars or cached raw-tick-derived time/range bars; tick bars are excluded, and cached volume bars currently require an unprotected EMA cross candidate"
+                "prepared kernel requires cached server bars or cached raw-tick-derived time/range bars; tick bars are excluded, and cached volume bars require a supported prepared EMA cross candidate"
                     .to_string(),
             );
         }

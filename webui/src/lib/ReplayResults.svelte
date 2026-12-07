@@ -1,5 +1,6 @@
 <script lang="ts">
 	export let jobId: string;
+	export let initialRunId = '';
 	type Point = { timestampNs: string; equity: number; cumulativeNetPnl: number };
 	type Summary = { initial_capital?: number; ending_equity?: number; return_on_initial_capital_pct?: number | null; closed_trade_count?: number; win_count?: number; loss_count?: number; win_rate_pct?: number | null; profit_factor?: number | null; max_drawdown_pct?: number | null };
 	type Run = { runId: string; parameters?: Record<string, unknown>; metrics: { grossPnl: number; netPnl: number; fees: number; maxDrawdown: number; tradeCount: number }; equity: Point[]; trades: Record<string, string>[]; result?: { summary?: Summary; metadata?: { account_currency?: string } } };
@@ -7,8 +8,15 @@
 	let error = '';
 	let loading = false;
 	let activeRun = '';
+	let appliedInitialRunKey = '';
 	let requestId = 0;
 	$: run = data?.runs.find(item => item.runId === activeRun) ?? data?.runs[0];
+	$: initialRunKey = initialRunId ? `${jobId}:${initialRunId}` : '';
+	$: if (data && initialRunKey && appliedInitialRunKey !== initialRunKey) {
+		if (data.runs.some(item => item.runId === initialRunId)) activeRun = initialRunId;
+		appliedInitialRunKey = initialRunKey;
+	}
+	$: initialRunUnavailable = !!initialRunKey && appliedInitialRunKey === initialRunKey && !!data && !data.runs.some(item => item.runId === initialRunId);
 	$: points = run?.equity ?? [];
 	$: peakValues = points.reduce((state: number[], point, index) => { state.push(Math.max(index ? state[index - 1] : point.equity, point.equity)); return state; }, []);
 	$: drawdowns = points.map((point, index) => peakValues[index] ? (point.equity - peakValues[index]) / peakValues[index] * 100 : 0);
@@ -54,7 +62,7 @@
 	$: if (!jobId) { requestId++; data = undefined; activeRun = ''; loading = false; error = ''; }
 </script>
 
-{#if loading}<p class="hint">Loading native replay artifacts…</p>{:else if error}<p class="error">{error}</p>{:else if run}
+{#if loading}<p class="hint">Loading native replay artifacts…</p>{:else if error}<p class="error">{error}</p>{:else if initialRunUnavailable}<p class="hint" role="alert">Replay artifacts do not include the selected sweep candidate ({initialRunId}). No other run is selected.</p>{:else if run}
 	<section class="results" aria-label="Native replay results">
 		{#if data && data.runs.length > 1}<label>Replay run <select bind:value={activeRun}>{#each data.runs as item}<option value={item.runId}>{runLabel(item)}</option>{/each}</select></label>{/if}
 		<div class="metrics"><div><small>Net P&amp;L</small><b>{money(run.metrics.netPnl)}</b></div><div><small>Gross P&amp;L</small><b>{money(run.metrics.grossPnl)}</b></div><div><small>Fees</small><b>{money(run.metrics.fees)}</b></div><div><small>Return</small><b>{number(run.result?.summary?.return_on_initial_capital_pct, '%')}</b></div><div><small>Starting capital</small><b>{money(run.result?.summary?.initial_capital)}</b></div><div><small>Ending equity</small><b>{money(run.result?.summary?.ending_equity)}</b></div><div><small>Max drawdown</small><b>{money(run.metrics.maxDrawdown)}</b></div><div><small>Max drawdown %</small><b>{number(run.result?.summary?.max_drawdown_pct, '%')}</b></div><div><small>Trades</small><b>{number(run.metrics.tradeCount)}</b></div><div><small>Closed trades</small><b>{number(run.result?.summary?.closed_trade_count)}</b></div><div><small>Win rate</small><b>{number(run.result?.summary?.win_rate_pct, '%')}</b></div><div><small>Profit factor</small><b>{number(run.result?.summary?.profit_factor)}</b></div><div><small>Wins / losses</small><b>{number(run.result?.summary?.win_count)} / {number(run.result?.summary?.loss_count)}</b></div></div>
