@@ -4,6 +4,7 @@ mod standalone;
 mod strategy;
 mod strategy_artifacts;
 mod strategy_editor;
+mod training;
 
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -72,6 +73,28 @@ async fn local_request_guard(request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {},
+                    _ = terminate.recv() => {},
+                }
+            }
+            Err(error) => {
+                eprintln!("Unable to register SIGTERM handler ({error}); waiting for Ctrl+C.");
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 pub(crate) async fn serve(listen: SocketAddr, assets: Option<PathBuf>) -> Result<()> {
     let assets = assets.unwrap_or_else(|| {
         let local = PathBuf::from("webui/dist-rust");
@@ -86,12 +109,17 @@ pub(crate) async fn serve(listen: SocketAddr, assets: Option<PathBuf>) -> Result
         "research workspace assets missing at {}; run `bun run build:rust` in webui",
         assets.display()
     );
+    training::initialize()
+        .await
+        .map_err(anyhow::Error::msg)
+        .context("initialize training recovery before starting the web server")?;
     let index = assets.join("rust.html");
     let app = Router::new()
         .merge(chart::router())
         .merge(standalone::router())
         .merge(strategy::router())
         .merge(strategy_editor::router())
+        .merge(training::router())
         .route("/", get_service(ServeFile::new(index)))
         .fallback_service(ServeDir::new(assets))
         .layer(DefaultBodyLimit::max(32 * 1024))
@@ -100,11 +128,11 @@ pub(crate) async fn serve(listen: SocketAddr, assets: Option<PathBuf>) -> Result
         .await
         .with_context(|| format!("bind web server to {listen}"))?;
     eprintln!("Research workspace listening on http://{listen}");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
+    let server_result = axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await;
+    training::shutdown_all().await;
+    server_result?;
     Ok(())
 }
 

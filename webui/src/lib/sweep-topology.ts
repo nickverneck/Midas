@@ -13,6 +13,8 @@ export type TopologyRun = {
 		maxDrawdown: number | null;
 		tradeCount: number | null;
 		fillCount: number | null;
+		fitness?: number | null;
+		evalFitness?: number | null;
 	};
 	error?: string | null;
 };

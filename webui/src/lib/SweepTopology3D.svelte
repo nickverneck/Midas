@@ -5,13 +5,21 @@
 	export let jobId: string | undefined = undefined;
 	export let snapshot: TopologySnapshot | undefined = undefined;
 	export let onOpenReplay: ((jobId: string, runId: string) => void) | undefined = undefined;
+	export let title = 'Parameter landscape';
+	export let description = 'Candidate outcomes across the sweep dimensions.';
+	export let allowSurface = true;
+	export let metricOptions: Array<{ key: keyof TopologyRun['metrics']; label: string }> | undefined = undefined;
+	export let defaultMetric: keyof TopologyRun['metrics'] = 'netPnl';
 
 	type MetricKey = keyof TopologyRun['metrics'];
-	const metrics: Array<{ key: MetricKey; label: string }> = [
+	const defaultMetrics: Array<{ key: MetricKey; label: string }> = [
 		{ key: 'netPnl', label: 'Net P&L' }, { key: 'grossPnl', label: 'Gross P&L' },
 		{ key: 'fees', label: 'Fees' }, { key: 'maxDrawdown', label: 'Max drawdown' },
 		{ key: 'tradeCount', label: 'Trade count' }, { key: 'fillCount', label: 'Fill count' }
 	];
+	let metrics = defaultMetrics;
+	let metricTouched = false;
+	$: metrics = metricOptions?.length ? metricOptions : defaultMetrics;
 	let fetched: TopologySnapshot | undefined;
 	let error = '';
 	let loading = false;
@@ -53,6 +61,8 @@
 	let fallbackPoints: ChartPoint[] = [];
 	let fallbackXLabel = '';
 	let fallbackYLabel = '';
+	$: if (!metricTouched && metricOptions?.length && metrics.some((metric) => metric.key === defaultMetric)) metricKey = defaultMetric;
+	$: if (!metrics.some((metric) => metric.key === metricKey)) metricKey = metrics.find((metric) => metric.key === defaultMetric)?.key ?? metrics[0]?.key ?? 'netPnl';
 
 	$: data = snapshot ?? fetched;
 	$: if (data) {
@@ -179,7 +189,7 @@
 		else yPath = value;
 		lastRenderKey = '';
 	}
-	function selectMetric(value: string) { metricKey = value as MetricKey; lastRenderKey = ''; }
+	function selectMetric(value: string) { metricTouched = true; metricKey = value as MetricKey; lastRenderKey = ''; }
 	function pinCandidate(run: TopologyRun) { selectedRunId = run.runId; previewRunId = run.runId; lastRenderKey = ''; }
 	function openReplay() { if (canOpenReplay && jobId && selectedCandidate) onOpenReplay?.(jobId, selectedCandidate.runId); }
 	function handlePlotKeydown(event: KeyboardEvent) {
@@ -315,8 +325,10 @@
 			const yNumeric = yAxis ? numericValues(yAxis) : false;
 			const varyingAxes = model.axes.filter((axis) => new Set(axis.values.map(String)).size > 1);
 			const selectedAxesCoverSweep = !!xPath && !!yPath && varyingAxes.every((axis) => axis.path === xPath || axis.path === yPath);
-			const canDrawSurface = xNumeric && yNumeric && selectedAxesCoverSweep;
-			surfaceNotice = !xNumeric || !yNumeric
+			const canDrawSurface = allowSurface && xNumeric && yNumeric && selectedAxesCoverSweep;
+			surfaceNotice = !allowSurface
+				? 'Evolution candidates are shown as individual observations; connecting them would imply a continuous surface that does not exist.'
+				: !xNumeric || !yNumeric
 				? 'No surface: choose numeric X and Y parameter axes.'
 				: !selectedAxesCoverSweep
 					? 'No surface: this sweep varies across additional parameter axes. Select axes that account for every varying dimension; the point cloud shows all candidates.'
@@ -425,8 +437,8 @@
 	}
 </script>
 
-<section class="topology" aria-label="Three dimensional strategy sweep topology">
-	<header><div><span class="eyebrow">SWEEP TOPOLOGY</span><h2>Parameter landscape</h2><p>Candidate outcomes across the sweep dimensions.</p></div>
+	<section class="topology" aria-label="Three dimensional strategy sweep topology">
+		<header><div><span class="eyebrow">SWEEP TOPOLOGY</span><h2>{title}</h2><p>{description}</p></div>
 		{#if data}<div class="counts" aria-label="Sweep counts"><span>{data.counts.completed} done</span><span>{data.counts.failed} failed</span><span>{data.counts.skipped} skipped</span><span>{data.counts.pending} pending</span></div>{/if}
 	</header>
 	{#if error}<p class="error" role="alert">{error}</p>{/if}
@@ -435,7 +447,7 @@
 		<div class="controls">
 			<label>X axis<select aria-label="X axis" value={xPath} onchange={(event) => selectAxis('x', event.currentTarget.value)}>{#each data.axes as axis}<option value={axis.path}>{axis.path}</option>{/each}</select></label>
 			{#if data.axes.length > 1}<label>Y axis<select aria-label="Y axis" value={yPath} onchange={(event) => selectAxis('y', event.currentTarget.value)}>{#each data.axes as axis}<option value={axis.path} disabled={axis.path === xPath}>{axis.path}</option>{/each}</select></label>{/if}
-			<label>Metric<select aria-label="Surface metric" value={metricKey} onchange={(event) => selectMetric(event.currentTarget.value)}>{#each metrics as metric}<option value={metric.key}>{metric.label}</option>{/each}</select></label>
+			<label>Metric<select aria-label="Topology metric" value={metricKey} onchange={(event) => selectMetric(event.currentTarget.value)}>{#each metrics as metric}<option value={metric.key}>{metric.label}</option>{/each}</select></label>
 			<span class="state">{data.status}</span>
 		</div>
 		<div class="plot-wrap"><!-- svelte-ignore a11y_no_noninteractive_tabindex a11y_no_noninteractive_element_interactions --><div class="plot" bind:this={canvasHost} role="application" tabindex="0" aria-label="Sweep candidates. Hover to preview. Click a point to pin it. Use arrow keys to select candidates." onkeydown={handlePlotKeydown}>{#if webglFailed}<svg class="fallback-chart" viewBox="0 0 720 340" role="group" aria-label="Two dimensional candidate plot. Color represents the selected metric.">
@@ -451,7 +463,7 @@
 				</svg>{/if}</div>{#if !threeReady && !webglFailed}<p class="message overlay">Preparing 3D view…</p>{/if}</div>
 		{#if data.counts.completed}<p class="selection-hint">Hover over a point to preview it. Click to pin a candidate, or focus the plot and use arrow keys.</p>{/if}
 		{#if webglFailed || renderError}<p class="fallback" role="status">{renderError || '3D rendering is unavailable in this browser. The sweep status and best candidate are still shown below.'}</p>{/if}
-		<div class="legend"><span class="completed"></span> completed candidate <span class="surface-key"></span> measured surface <span class="selected-key"></span> pinned candidate <span class="winner-key">★</span> actual best</div>
+		<div class="legend"><span class="completed"></span> completed candidate {#if allowSurface}<span class="surface-key"></span> measured surface {/if}<span class="selected-key"></span> pinned candidate <span class="winner-key">★</span> actual best</div>
 		<p class="axes-copy">X: <strong>{xPath || '—'}</strong>{yPath ? ` · Y: ${yPath}` : ' · One parameter axis'} · Z: <strong>{metrics.find((item) => item.key === metricKey)?.label}</strong></p>
 		{#if surfaceNotice && threeReady && !webglFailed}<p class="surface-notice" role="status">{surfaceNotice}</p>{/if}
 		{#if previewCandidate && previewCandidate.runId !== selectedCandidate?.runId}<aside class="preview" aria-live="polite"><span class="eyebrow">PREVIEW · {metrics.find((item) => item.key === metricKey)?.label} {format(previewCandidate.metrics[metricKey] ?? undefined)}</span><strong>{previewCandidate.runId}</strong><span>{Object.entries(previewCandidate.parameters).map(([key, value]) => `${key.split('.').at(-1)}=${String(value)}`).join(' · ')}</span></aside>{/if}

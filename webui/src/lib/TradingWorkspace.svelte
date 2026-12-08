@@ -8,6 +8,7 @@
  import ReplayJobProgress from '$lib/ReplayJobProgress.svelte';
  import StrategyCandidateImport from '$lib/StrategyCandidateImport.svelte';
  import StandaloneMarketSource from '$lib/StandaloneMarketSource.svelte';
+ import TrainingWorkspace from '$lib/TrainingWorkspace.svelte';
  import { providerSnapshotBars } from '$lib/provider-snapshot-bars';
  import { RequestEpoch } from '$lib/request-epoch';
  import { createChartEx, defaultHorzScaleBehavior, CandlestickSeries, ColorType, type IChartApi, type UTCTimestamp } from 'lightweight-charts';
@@ -21,7 +22,10 @@
  type TopologySnapshot={sweepId:string;status:string;axes:{path:string;values:(string|number|boolean|null)[]}[];runs:{runIndex:number;runId:string;status:string;skipped:boolean;parameters:Record<string,unknown>;metrics:{grossPnl:number|null;netPnl:number|null;fees:number|null;maxDrawdown:number|null;tradeCount:number|null;fillCount:number|null};error:string|null}[];counts:{planned:number;completed:number;failed:number;skipped:number;pending:number}};
  type PineSweepHistory={id:string;strategyId:string;strategyName:string;source:string;sweepId:string;storedAt:string;status:string;enabledRanges:{name:string;kind:string;start:string;end:string;step:string;values:(number|string)[]}[];snapshot:TopologySnapshot;feeSchedule:FeeSchedule;dataset:{symbol:string;timeframe:string;barKind:string;barCount:number;startTime:string|null;endTime:string|null}};
 	 const PINE_HISTORY_KEY='midas-pine-sweep-history'; const PINE_HISTORY_SELECTION_KEY='midas-pine-sweep-history-selection'; const PINE_HISTORY_MAX=8; const PINE_HISTORY_MAX_CHARS=2_000_000;
- let showTools=false; let showAnalysis=false; let showTopology=false; let topologyMounted=false; let showResultsMenu=false; let chartEl:HTMLDivElement; let chart:IChartApi|undefined; let candleSeries:any; let chartSource=''; let raw:Candle[]=[]; let chartTimestampLabels=new Map<number,string>(); let csvName=''; let csvError=''; let symbol='—'; let timeframe='5 min'; let barType='Time bars'; let strategy='EMA crossover'; let source='Upload CSV'; let saved:Saved[]=[]; let configName='Untitled workspace'; let toast=''; let showSaved=false; let heikin=false; let strategyBuilderView:'new'|'load'='new'; let selectedScriptStrategy:ScriptStrategy|undefined; let pineBusy=false; let pineError=''; let pineOutput=''; let pineLastOperation:'validate'|'run'|'sweep'|''='';
+	type AppView='backtest'|'train';
+	let activeView:AppView='backtest';
+	let trainMounted=false;
+	 let showTools=false; let showAnalysis=false; let showTopology=false; let topologyMounted=false; let showResultsMenu=false; let chartEl:HTMLDivElement; let chart:IChartApi|undefined; let candleSeries:any; let chartSource=''; let raw:Candle[]=[]; let chartTimestampLabels=new Map<number,string>(); let csvName=''; let csvError=''; let symbol='—'; let timeframe='5 min'; let barType='Time bars'; let strategy='EMA crossover'; let source='Upload CSV'; let saved:Saved[]=[]; let configName='Untitled workspace'; let toast=''; let showSaved=false; let heikin=false; let strategyBuilderView:'new'|'load'='new'; let selectedScriptStrategy:ScriptStrategy|undefined; let pineBusy=false; let pineError=''; let pineOutput=''; let pineLastOperation:'validate'|'run'|'sweep'|''='';
  let toolsDialog: HTMLDialogElement | undefined;
  let analysisDialog: HTMLDialogElement | undefined;
  let topologyDialog: HTMLDialogElement | undefined;
@@ -249,21 +253,33 @@
  function closeTools(){if(toolsDialog?.open)toolsDialog.close();showTools=false}
  async function openAnalysis(){showAnalysis=true;await tick();if(analysisDialog&&!analysisDialog.open)analysisDialog.showModal()}
  async function openTopology(){topologyMounted=true;showTopology=true;await tick();if(topologyDialog&&!topologyDialog.open)topologyDialog.showModal()}
+	async function selectView(view:AppView){if(view==='train')trainMounted=true;if(activeView===view)return;activeView=view;showResultsMenu=false;if(view==='backtest'){await tick();chart?.applyOptions({})}}
+	async function toggleResultsPanel(){if(activeView!=='backtest')await selectView('backtest');showResultsMenu=!showResultsMenu}
+	function handleAppShortcut(event:KeyboardEvent){if(!(event.metaKey||event.ctrlKey)||!event.altKey||event.shiftKey||event.isComposing||document.querySelector('dialog[open]'))return;const target=event.target;if(target instanceof HTMLElement&&(target.isContentEditable||target.closest('input,textarea,select,[contenteditable]:not([contenteditable="false"]),[role="textbox"]')))return;if(event.code==='Digit1'){event.preventDefault();void selectView('backtest')}else if(event.code==='Digit2'){event.preventDefault();void selectView('train')}}
 	function selectPineHistory(value:string){const strategyId=selectedScriptStrategy?.id;if(!strategyId)return;pineHistorySelectionByStrategy={...pineHistorySelectionByStrategy,[strategyId]:value};try{localStorage.setItem(PINE_HISTORY_SELECTION_KEY,JSON.stringify(pineHistorySelectionByStrategy))}catch{}}
  async function openReplayCandidate(jobId:string,runId:string){selectedHistoryJobId=jobId;selectedReplayRunId=runId;showTopology=false;topologyDialog?.close();await openAnalysis()}
  function closeAnalysis(){if(analysisDialog?.open)analysisDialog.close();showAnalysis=false}
  function save(){saved=[{id:Date.now(),name:configName.trim()||'Untitled workspace',symbol,timeframe,barType,strategy,ha:heikin,updated:new Date().toLocaleDateString()},...saved];localStorage.setItem('midas-research-configs',JSON.stringify(saved));toast='Workspace saved on this device';setTimeout(()=>toast='',2200)}
  function restore(x:Saved){invalidateLive();source='Upload CSV';liveBars=[];liveError='';liveUpdatedAt=0;chartTimestampLabels=new Map();cacheRequest++;cacheLoading=false;configName=x.name;symbol=x.symbol;timeframe=x.timeframe;barType=x.barType;strategy=x.strategy;heikin=x.ha;raw=[];csvName='';cacheStatus='';cacheError='';restoredWithoutData=true;toast='Loaded settings; data must be selected again';setTimeout(()=>toast='',2600)}
  function removeSaved(id:number){saved=saved.filter(x=>x.id!==id);localStorage.setItem('midas-research-configs',JSON.stringify(saved))}
- onMount(()=>{try{saved=JSON.parse(localStorage.getItem('midas-research-configs')||'[]')}catch{saved=[]}loadPineSweepHistory();void discoverCache();void refreshStrategy();strategyPoll=window.setInterval(()=>{if(activeJob)void pollStrategy()},1300);livePoll=window.setInterval(()=>{liveNow=Date.now();if(source==='Live engine')void refreshLive()},2000);const ro=new ResizeObserver(()=>chart?.applyOptions({}));if(chartEl)ro.observe(chartEl);return()=>{window.clearInterval(strategyPoll);window.clearInterval(livePoll);invalidateLive();ro.disconnect();chart?.remove()}}); $: if(chartEl && candles) draw();
+	 onMount(()=>{try{saved=JSON.parse(localStorage.getItem('midas-research-configs')||'[]')}catch{saved=[]}loadPineSweepHistory();void discoverCache();void refreshStrategy();strategyPoll=window.setInterval(()=>{if(activeJob)void pollStrategy()},1300);livePoll=window.setInterval(()=>{liveNow=Date.now();if(source==='Live engine')void refreshLive()},2000);const ro=new ResizeObserver(()=>chart?.applyOptions({}));if(chartEl)ro.observe(chartEl);window.addEventListener('keydown',handleAppShortcut);return()=>{window.removeEventListener('keydown',handleAppShortcut);window.clearInterval(strategyPoll);window.clearInterval(livePoll);invalidateLive();ro.disconnect();chart?.remove()}}); $: if(chartEl && candles) draw();
 </script>
 <div class="shell">
-	<aside class="rail" aria-label="Workspace tools">
+	<aside class="rail" aria-label="Main navigation">
 		<a class="brand" href="/" aria-label="Midas home"><span class="brand-mark">M</span><span>MIDAS</span></a>
-		<div class="rail-bottom"><button class="rail-results" type="button" aria-label="Open results side menu" aria-expanded={showResultsMenu} title="Results" onclick={() => showResultsMenu = !showResultsMenu}><BarChart3 size={16}/></button><div class="avatar">MN</div></div>
+		<nav class="rail-nav" aria-label="Workspace destinations">
+			<button class="rail-link" class:selected={activeView==='backtest'} type="button" aria-label="Backtest" aria-current={activeView==='backtest'?'page':undefined} title="Backtest · Ctrl/Cmd+Alt+1" onclick={()=>void selectView('backtest')}><BarChart3 size={18}/></button>
+			<button class="rail-link" class:selected={activeView==='train'} type="button" aria-label="Train model" aria-current={activeView==='train'?'page':undefined} title="Train model · Ctrl/Cmd+Alt+2" onclick={()=>void selectView('train')}><Activity size={18}/></button>
+			<button class="rail-link" class:selected={showAnalysis} type="button" aria-label="Open results analysis" aria-pressed={showAnalysis} title="Results" disabled={!displayRun&&!historyJobs.length} onclick={()=>void openAnalysis()}><FolderOpen size={18}/></button>
+		</nav>
+		<div class="rail-bottom"><button class="rail-results" type="button" aria-label="Open results side menu" aria-expanded={showResultsMenu} title="Results panel" onclick={() => showResultsMenu = !showResultsMenu}><BarChart3 size={16}/></button><div class="avatar">MN</div></div>
 	</aside>
 	<main class="main" id="workspace">
 		<div class="content">
+			<section class="train-view app-view" class:is-active={activeView==='train'} aria-hidden={activeView!=='train'} aria-label="Model training">
+				{#if trainMounted}<div class="training-host"><TrainingWorkspace active={activeView === 'train'} /></div>{/if}
+			</section>
+			<div class="backtest-view app-view" class:is-active={activeView==='backtest'} aria-hidden={activeView!=='backtest'}>
 			{#if showSaved}<section class="saved"><div class="saved-head"><div><b>Saved workspaces</b><p>Stored in this browser on this device.</p></div><button class="icon" aria-label="Close" onclick={()=>showSaved=false}>×</button></div>{#if !saved.length}<div class="empty-saved">No saved workspaces yet. Save this setup to return later.</div>{:else}{#each saved as x}<div class="saved-item"><button class="saved-name" onclick={()=>restore(x)}><b>{x.name}</b><span>{x.symbol} · {x.timeframe} · {x.strategy}</span></button><small>{x.updated}</small><button class="icon" aria-label="Delete saved workspace" onclick={()=>removeSaved(x.id)}><Trash2 size={15}/></button></div>{/each}{/if}</section>{/if}
 
 		<div class="workspace-layout" class:has-active-job={!!activeJob} class:show-results-menu={showResultsMenu}>
@@ -412,8 +428,15 @@
 			</div>
 		</aside>
 		</div>
+			</div>
 		</div>
 	</main>
+	<nav class="mobile-nav" aria-label="Main navigation">
+		<button class="mobile-nav-link" class:selected={activeView==='backtest'} type="button" aria-label="Backtest" aria-current={activeView==='backtest'?'page':undefined} title="Backtest · Ctrl/Cmd+Alt+1" onclick={()=>void selectView('backtest')}><BarChart3 size={19}/><span>Backtest</span></button>
+		<button class="mobile-nav-link" class:selected={activeView==='train'} type="button" aria-label="Train model" aria-current={activeView==='train'?'page':undefined} title="Train model · Ctrl/Cmd+Alt+2" onclick={()=>void selectView('train')}><Activity size={19}/><span>Train</span></button>
+		<button class="mobile-nav-link" class:selected={showAnalysis} type="button" aria-label="Results" aria-pressed={showAnalysis} title="Results" disabled={!displayRun&&!historyJobs.length} onclick={()=>void openAnalysis()}><FolderOpen size={19}/><span>Results</span></button>
+		<button class="mobile-nav-link" class:selected={showResultsMenu} type="button" aria-label="More replay tools" aria-expanded={showResultsMenu} title="More replay tools" onclick={()=>void toggleResultsPanel()}><ChevronDown size={19}/><span>More</span></button>
+	</nav>
 	<dialog bind:this={providerDialog} class="modal-card provider-card" aria-labelledby="provider-title">
 		<header class="modal-head"><div><div class="kicker">MARKET SOURCE</div><h2 id="provider-title">Provider stream controls</h2></div><button class="icon modal-close" type="button" aria-label="Close provider controls" onclick={closeProviderDialog}>×</button></header>
 		<div class="modal-body">{#if source === 'Provider snapshot'}<StandaloneMarketSource on:snapshot={showProviderSnapshot} on:state={showProviderState}/>{/if}</div>
@@ -445,6 +468,7 @@
 </div>
 
 <style>
+:global(:root) { --mobile-nav-row: 58px; --mobile-nav-total: calc(var(--mobile-nav-row) + env(safe-area-inset-bottom, 0px)); }
 :global(html), :global(body), :global(#svelte) { width: 100%; height: 100%; overflow: hidden; }
 :global(*) { box-sizing: border-box; }
 :global(body) { min-width: 320px; margin: 0; background: #f4f2ec; color: #282921; font-family: 'DM Sans', sans-serif; font-size: 13px; }
@@ -454,12 +478,24 @@
 .rail { width: 58px; flex: 0 0 58px; display: flex; flex-direction: column; align-items: center; gap: 30px; padding: 12px 0; background: #242920; color: #d8d9ce; }
 .brand { display: flex; flex-direction: column; align-items: center; gap: 7px; color: #f0eee6; text-decoration: none; font: 700 9px Manrope, sans-serif; letter-spacing: .16em; }
 .brand-mark { width: 30px; height: 30px; display: grid; place-items: center; border-radius: 9px; background: #bb984f; color: #242920; font: 800 16px Manrope, sans-serif; }
+.rail-nav { width: 100%; display: flex; flex-direction: column; align-items: center; gap: 7px; }
+.rail-link { position: relative; width: 38px; height: 38px; display: grid; place-items: center; border: 1px solid transparent; border-radius: 10px; background: transparent; color: #aeb2a6; transition: color .16s ease, background .16s ease, border-color .16s ease, transform .16s ease; }
+.rail-link:hover:not(:disabled) { transform: translateY(-1px); color: #f3ead5; background: #33392e; }
+.rail-link.selected { border-color: #55594b; background: #383e33; color: #e5c879; box-shadow: inset 3px 0 #bb984f; }
+.rail-link:disabled { cursor: not-allowed; opacity: .42; }
+.rail-link:focus-visible, .mobile-nav-link:focus-visible { outline: 2px solid #d8bd76; outline-offset: 2px; }
 .rail-bottom { display: flex; flex-direction: column; align-items: center; gap: 12px; margin-top: auto; }
 .rail-results { display: none; width: 32px; height: 32px; place-items: center; border: 1px solid #55594f; border-radius: 8px; background: transparent; color: #d8d9ce; }
 .rail-results:hover, .rail-results[aria-expanded="true"] { border-color: #bb984f; color: #e4c986; }
 .avatar { width: 29px; height: 29px; display: grid; place-items: center; border-radius: 50%; background: #d7d1c1; color: #4c4d42; font: 700 10px Manrope, sans-serif; }
 .main { min-width: 0; height: 100%; flex: 1; display: flex; flex-direction: column; overflow: hidden; }
 .content { position: relative; width: 100%; max-width: none; height: 100%; min-height: 0; flex: 1; margin: 0; padding: 8px; overflow: hidden; }
+.app-view:not(.is-active) { display: none; }
+.backtest-view.is-active { height: 100%; min-height: 0; animation: view-enter .18s ease both; }
+.train-view.is-active { position: absolute; inset: 8px; display: flex; min-width: 0; min-height: 0; overflow: hidden; overscroll-behavior: contain; border: 1px solid #e8e5dc; border-radius: 13px; background: radial-gradient(ellipse at 80% 0%, #fffdf7 0%, #fbfaf7 50%, #f4f2ec 100%); animation: view-enter .18s ease both; }
+.training-host { width: 100%; height: 100%; min-width: 0; min-height: 0; padding: 12px; }
+.mobile-nav { display: none; }
+@keyframes view-enter { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
 .grid { display: grid; }
 .workspace-layout { position: relative; width: 100%; height: 100%; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 286px; gap: 8px; overflow: hidden; }
 .workspace-grid { width: 100%; height: 100%; min-height: 0; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 4fr) minmax(132px, 1fr); gap: 8px; overflow: hidden; }
@@ -618,15 +654,14 @@
   .results-sidebar { position: absolute; z-index: 35; top: 0; right: 0; bottom: 0; width: min(320px, calc(100vw - 70px)); display: none; box-shadow: 0 12px 38px #24292026; }
   .workspace-layout.show-results-menu .results-sidebar { display: flex; }
   .rail-results, .results-close { display: grid; }
+  .results-sidebar-body { overflow-y: auto; overscroll-behavior: contain; }
   .chart-head { align-items: flex-start; }
   .market-actions { max-width: 68%; }
   .dock-header { grid-template-columns: minmax(100px, 1fr) auto; }
   .saved { right: 10px; }
 }
 @media (max-width: 640px) {
-  .rail { width: 44px; flex-basis: 44px; gap: 20px; padding: 10px 0; }
   .brand-mark { width: 27px; height: 27px; }
-  .content { padding: 5px; }
   .workspace-grid { grid-template-rows: minmax(0, 4fr) minmax(155px, 1fr); gap: 5px; }
   .chart-panel { padding: 8px; }
   .chart-head { flex-direction: column; gap: 5px; }
@@ -656,5 +691,45 @@
   .topology-body { padding: 7px; }
   .modal-head { padding: 10px 12px; }
   .modal-body { padding: 10px 12px 14px; }
+}
+@media (max-width: 760px), (max-height: 520px) and (orientation: landscape) and (pointer: coarse) {
+  .rail { display: none; }
+  .shell { height: calc(100dvh - var(--mobile-nav-total)); }
+  .content { padding: 5px; }
+  .train-view.is-active { inset: 5px; }
+  .mobile-nav { position: fixed; z-index: 75; right: 0; bottom: 0; left: 0; height: var(--mobile-nav-total); display: flex; align-items: stretch; justify-content: space-around; gap: 6px; padding: 5px 10px calc(5px + env(safe-area-inset-bottom, 0px)); border-top: 1px solid #dedbd2; background: #fbfaf7ee; box-shadow: 0 -5px 18px #2429200b; backdrop-filter: blur(16px); }
+  .mobile-nav-link { min-width: 0; min-height: 44px; flex: 1 1 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; border: 1px solid transparent; border-radius: 9px; background: transparent; color: #817d71; font-size: 9px; font-weight: 600; transition: color .16s ease, background .16s ease, border-color .16s ease; }
+  .mobile-nav-link.selected, .mobile-nav-link[aria-pressed="true"] { border-color: #e5e0d4; background: #f1efe8; color: #526650; }
+  .mobile-nav-link:disabled { cursor: not-allowed; opacity: .4; }
+  .rail-results { display: none; }
+  .results-sidebar { width: min(360px, calc(100vw - 16px)); }
+  .training-host { padding: 8px; }
+}
+@media (min-width: 641px) and (max-width: 920px) {
+  .training-host { padding: 10px; }
+}
+@media (max-width: 760px) and (max-height: 700px), (max-height: 520px) and (orientation: landscape) and (pointer: coarse) {
+  :global(:root) { --mobile-nav-row: 46px; }
+  .mobile-nav { gap: 4px; padding: 3px 8px calc(3px + env(safe-area-inset-bottom, 0px)); }
+  .mobile-nav-link { min-height: 38px; }
+  .mobile-nav-link span { display: none; }
+  .workspace-grid { grid-template-rows: minmax(0, 1fr) minmax(132px, .52fr); gap: 4px; }
+  .workspace-layout.has-active-job .workspace-grid { grid-template-rows: minmax(0, 1fr) minmax(142px, .58fr); }
+  .chart-panel { gap: 3px; padding: 6px; }
+  .chart-head { min-height: 30px; flex-direction: row; align-items: center; gap: 5px; }
+  .chart-heading { min-width: 0; }
+  .chart-heading .kicker, .chart-meta, .chart-foot { display: none; }
+  .instrument strong { font-size: 13px; }
+  .market-actions { max-width: 68%; }
+  .market-toolbar { min-height: 30px; gap: 4px; padding: 2px 0; }
+  .market-toolbar .market-note { display: none; }
+  .dock-body { overflow-y: auto; overscroll-behavior: contain; }
+  .strategy-dock { padding: 5px 8px; }
+  .training-host { padding: 6px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .rail-link, .mobile-nav-link { transition: none; }
+  .rail-link:hover:not(:disabled) { transform: none; }
+  .backtest-view.is-active, .train-view.is-active { animation: none; }
 }
 </style>
