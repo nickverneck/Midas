@@ -342,6 +342,67 @@ fn project_root() -> PathBuf {
     fs::canonicalize(&cwd).unwrap_or(cwd)
 }
 
+/// Opt-in policy for symlinked managed paths.
+///
+/// Disabled by default. When enabled with `MIDAS_ALLOW_SYMLINKED_RUN_DIR=1`,
+/// managed path checks still require every symlink target to resolve inside the
+/// project root or one of the explicitly trusted roots listed in
+/// `MIDAS_TRUSTED_DATA_ROOTS` (colon-separated absolute paths). This keeps the
+/// path-escape protection while allowing a deliberate relocation of `.run`.
+struct SymlinkPolicy {
+    allow: bool,
+    trusted_roots: Vec<PathBuf>,
+}
+
+impl SymlinkPolicy {
+    fn from_env() -> Self {
+        let allow = std::env::var_os("MIDAS_ALLOW_SYMLINKED_RUN_DIR")
+            .map(|value| {
+                matches!(
+                    value.to_string_lossy().trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+            .unwrap_or(false);
+        let trusted_roots = std::env::var_os("MIDAS_TRUSTED_DATA_ROOTS")
+            .map(|value| {
+                value
+                    .to_string_lossy()
+                    .split(':')
+                    .filter(|item| !item.trim().is_empty())
+                    .map(|item| {
+                        let path = PathBuf::from(item.trim());
+                        fs::canonicalize(&path).unwrap_or(path)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            allow,
+            trusted_roots,
+        }
+    }
+
+    fn is_trusted(&self, root: &FsPath, path: &FsPath) -> bool {
+        path.starts_with(root)
+            || (self.allow && self.trusted_roots.iter().any(|trusted| path.starts_with(trusted)))
+    }
+}
+
+fn symlink_policy() -> &'static SymlinkPolicy {
+    static POLICY: OnceLock<SymlinkPolicy> = OnceLock::new();
+    POLICY.get_or_init(|| {
+        let policy = SymlinkPolicy::from_env();
+        if policy.allow {
+            eprintln!(
+                "warning: MIDAS_ALLOW_SYMLINKED_RUN_DIR is enabled; managed symlinks are allowed only into {:?}",
+                policy.trusted_roots
+            );
+        }
+        policy
+    })
+}
+
 async fn ensure_initialized(state: &TrainingState) -> ApiResult<()> {
     let mut initialized = state.initialized.lock().await;
     if *initialized {
@@ -649,6 +710,15 @@ fn now() -> String {
 }
 
 fn ensure_managed_dir(root: &FsPath, relative: &str, private: bool) -> std::io::Result<PathBuf> {
+    ensure_managed_dir_with(root, relative, private, symlink_policy())
+}
+
+fn ensure_managed_dir_with(
+    root: &FsPath,
+    relative: &str,
+    private: bool,
+    policy: &SymlinkPolicy,
+) -> std::io::Result<PathBuf> {
     let relative = FsPath::new(relative);
     if relative.is_absolute()
         || relative
@@ -668,7 +738,20 @@ fn ensure_managed_dir(root: &FsPath, relative: &str, private: bool) -> std::io::
         current.push(name);
         match fs::symlink_metadata(&current) {
             Ok(metadata) => {
-                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                if metadata.file_type().is_symlink() {
+                    if !policy.allow {
+                        return Err(std::io::Error::other(
+                            "managed path contains a non-directory component",
+                        ));
+                    }
+                    let target = fs::canonicalize(&current)?;
+                    if !policy.is_trusted(&root, &target) {
+                        return Err(std::io::Error::other(
+                            "managed symlink escapes the project root and trusted data roots",
+                        ));
+                    }
+                    current = target;
+                } else if !metadata.is_dir() {
                     return Err(std::io::Error::other(
                         "managed path contains a non-directory component",
                     ));
@@ -686,12 +769,18 @@ fn ensure_managed_dir(root: &FsPath, relative: &str, private: bool) -> std::io::
         }
     }
     let canonical = fs::canonicalize(&current)?;
-    if !canonical.starts_with(&root) {
+    if !policy.is_trusted(&root, &canonical) {
         return Err(std::io::Error::other(
             "managed directory escaped project root",
         ));
     }
-    Ok(canonical)
+    if policy.allow {
+        // Keep callers on project-relative `.run/...` paths; the OS follows the
+        // symlink on access while the canonical target was validated above.
+        Ok(root.join(relative))
+    } else {
+        Ok(canonical)
+    }
 }
 
 fn write_private_file(path: &FsPath, bytes: &[u8]) -> std::io::Result<()> {
@@ -748,6 +837,14 @@ fn root_relative(root: &FsPath, path: &FsPath) -> Option<String> {
 }
 
 fn no_symlink_components(root: &FsPath, candidate: &FsPath) -> std::io::Result<PathBuf> {
+    no_symlink_components_with(root, candidate, symlink_policy())
+}
+
+fn no_symlink_components_with(
+    root: &FsPath,
+    candidate: &FsPath,
+    policy: &SymlinkPolicy,
+) -> std::io::Result<PathBuf> {
     let root = fs::canonicalize(root)?;
     let candidate = if candidate.is_absolute() {
         candidate.to_path_buf()
@@ -773,16 +870,29 @@ fn no_symlink_components(root: &FsPath, candidate: &FsPath) -> std::io::Result<P
         current.push(name);
         let metadata = fs::symlink_metadata(&current)?;
         if metadata.file_type().is_symlink() {
-            return Err(std::io::Error::other("symlink paths are not allowed"));
+            if !policy.allow {
+                return Err(std::io::Error::other("symlink paths are not allowed"));
+            }
+            let target = fs::canonicalize(&current)?;
+            if !policy.is_trusted(&root, &target) {
+                return Err(std::io::Error::other(
+                    "symlink target is outside the project root and trusted data roots",
+                ));
+            }
+            current = target;
         }
     }
     let canonical = fs::canonicalize(&current)?;
-    if !canonical.starts_with(&root) {
+    if !policy.is_trusted(&root, &canonical) {
         return Err(std::io::Error::other(
             "path resolves outside the project root",
         ));
     }
-    Ok(canonical)
+    if policy.allow {
+        Ok(candidate)
+    } else {
+        Ok(canonical)
+    }
 }
 
 fn safe_catalog_directory(root: &FsPath, relative: &str) -> Option<PathBuf> {
@@ -2666,7 +2776,8 @@ fn create_run_dir(root: &FsPath, relative: &str) -> ApiResult<PathBuf> {
         fs::set_permissions(&output, fs::Permissions::from_mode(0o700)).map_err(|_| internal())?;
     }
     let canonical = fs::canonicalize(&output).map_err(|_| internal())?;
-    if !canonical.starts_with(root) {
+    let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    if !symlink_policy().is_trusted(&canonical_root, &canonical) {
         return Err(internal());
     }
     Ok(canonical)
@@ -3239,4 +3350,97 @@ fn parse_last_json_line(output: &str) -> Option<Value> {
         .lines()
         .rev()
         .find_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+}
+
+#[cfg(all(test, unix))]
+mod symlink_policy_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn scratch(tag: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or_default();
+        let dir = std::env::temp_dir().join(format!(
+            "midas-symlink-{tag}-{}-{nonce}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn make_link(target: &FsPath, link: &FsPath) {
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    #[test]
+    fn default_policy_rejects_symlinked_managed_dir() {
+        let base = scratch("default");
+        let root = base.join("root");
+        let external = base.join("external");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&external).unwrap();
+        let root = fs::canonicalize(&root).unwrap();
+        make_link(&external, &root.join(".run"));
+
+        let policy = SymlinkPolicy {
+            allow: false,
+            trusted_roots: vec![external],
+        };
+        assert!(ensure_managed_dir_with(&root, ".run/jobs", false, &policy).is_err());
+        assert!(
+            no_symlink_components_with(&root, &root.join(".run/jobs"), &policy).is_err()
+        );
+    }
+
+    #[test]
+    fn enabled_policy_allows_symlink_into_trusted_root() {
+        let base = scratch("trusted");
+        let root = base.join("root");
+        let external = base.join("external");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&external).unwrap();
+        let root = fs::canonicalize(&root).unwrap();
+        let external = fs::canonicalize(&external).unwrap();
+        make_link(&external, &root.join(".run"));
+
+        let policy = SymlinkPolicy {
+            allow: true,
+            trusted_roots: vec![external.clone()],
+        };
+        let resolved = ensure_managed_dir_with(&root, ".run/jobs", false, &policy).unwrap();
+        assert_eq!(resolved, root.join(".run/jobs"));
+        assert!(external.join("jobs").is_dir());
+
+        let file = root.join(".run/jobs/run.json");
+        fs::write(&file, b"{}").unwrap();
+        let checked = no_symlink_components_with(&root, &file, &policy).unwrap();
+        assert_eq!(checked, file);
+        assert!(external.join("jobs/run.json").is_file());
+    }
+
+    #[test]
+    fn enabled_policy_still_rejects_symlink_outside_trusted_roots() {
+        let base = scratch("outside");
+        let root = base.join("root");
+        let trusted = base.join("trusted");
+        let outside = base.join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&trusted).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let root = fs::canonicalize(&root).unwrap();
+        let trusted = fs::canonicalize(&trusted).unwrap();
+        make_link(&outside, &root.join(".run"));
+
+        let policy = SymlinkPolicy {
+            allow: true,
+            trusted_roots: vec![trusted],
+        };
+        assert!(ensure_managed_dir_with(&root, ".run/jobs", false, &policy).is_err());
+        assert!(
+            no_symlink_components_with(&root, &root.join(".run/jobs"), &policy).is_err()
+        );
+    }
 }
