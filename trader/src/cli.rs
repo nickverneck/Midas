@@ -203,6 +203,20 @@ pub(crate) struct ImportDatabentoTradesArgs {
     pub(crate) overwrite: bool,
 }
 
+#[cfg(feature = "replay")]
+#[derive(Debug, Clone, Args)]
+pub(crate) struct ImportActiveGcTapeArgs {
+    /// Causally rolled active-contract GC tape produced by build_active_gc.
+    #[arg(long)]
+    pub(crate) input: PathBuf,
+    /// New isolated replay-cache root. Existing cache roots are not overwritten.
+    #[arg(long, default_value = ".run/active-gc-replay-cache")]
+    pub(crate) cache_dir: PathBuf,
+    /// Last timestamp allowed in the tape; the reserved final holdout starts here.
+    #[arg(long, default_value = "2026-08-20T00:00:00Z")]
+    pub(crate) holdout_start: String,
+}
+
 #[derive(Debug, Clone, Args)]
 pub(crate) struct ExportNinjaTraderNcdArgs {
     /// One .ncd file or a directory whose .ncd files should be combined.
@@ -678,6 +692,10 @@ pub(crate) enum Mode {
     /// Import a Databento trades ZIP into an isolated replay raw-tick Parquet cache.
     #[command(name = "import-databento-trades")]
     ImportDatabentoTrades(ImportDatabentoTradesArgs),
+    /// Import the locally constructed, causally rolled active GC tape into replay cache.
+    #[cfg(feature = "replay")]
+    #[command(name = "import-active-gc-tape")]
+    ImportActiveGcTape(ImportActiveGcTapeArgs),
     /// Decode NinjaTrader .ncd data to a timestamped CSV.
     #[command(name = "export-ninjatrader-ncd")]
     ExportNinjaTraderNcd(ExportNinjaTraderNcdArgs),

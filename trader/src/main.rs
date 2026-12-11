@@ -1,3 +1,5 @@
+#[cfg(feature = "replay")]
+mod active_gc_import;
 mod app;
 mod broker;
 mod cli;
@@ -32,6 +34,8 @@ mod tui_runtime;
 #[cfg(feature = "web-ui")]
 mod web;
 
+#[cfg(feature = "replay")]
+use active_gc_import::import_active_gc_tape;
 use anyhow::Result;
 use clap::Parser;
 use cli::{Cli, Mode};
@@ -202,6 +206,10 @@ async fn main() -> Result<()> {
     #[cfg(feature = "replay")]
     if let Some(Mode::ImportDatabentoTrades(args)) = cli.mode.clone() {
         return import_databento_trades(args);
+    }
+    #[cfg(feature = "replay")]
+    if let Some(Mode::ImportActiveGcTape(args)) = cli.mode.clone() {
+        return import_active_gc_tape(args);
     }
     if let Some(Mode::ExportNinjaTraderNcd(args)) = cli.mode.clone() {
         return export_ninjatrader_ncd(args);
