@@ -1,7 +1,7 @@
 use crate::app::{self, App, EngineKey};
 use crate::broker::{
-    NinjaTraderReplaySpeed, SERVICE_COMMAND_QUEUE_CAPACITY, ServiceCommand,
-    ServiceCommandSender, ServiceEvent, SessionKind, service_command_channel,
+    NinjaTraderReplaySpeed, SERVICE_COMMAND_QUEUE_CAPACITY, ServiceCommand, ServiceCommandSender,
+    ServiceEvent, SessionKind, service_command_channel,
 };
 use crate::cli::Cli;
 use crate::config::AppConfig;

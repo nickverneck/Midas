@@ -68,9 +68,7 @@ impl AttachHydration {
             // offline hydration response. Transport loss is reported by the
             // relay as EngineRelayMessage::Closed, while broker failures are
             // represented by Error.
-            ServiceEvent::Disconnected
-                if expected_session.is_some() && self.saw_connected =>
-            {
+            ServiceEvent::Disconnected if expected_session.is_some() && self.saw_connected => {
                 return AttachHydrationProgress::Terminal;
             }
             ServiceEvent::Disconnected if expected_session.is_none() => {
