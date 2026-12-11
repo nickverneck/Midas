@@ -321,6 +321,10 @@ pub(crate) struct ReplaySweepSpec {
     /// live execution configuration or dispatch.
     #[serde(default)]
     pub(crate) replay_markov_orientation_gate: ReplayMarkovOrientationGateConfig,
+    /// Optional deterministic, cost-adjusted ATR entry filter used only by
+    /// prepared replay research. Disabled preserves historical behavior.
+    #[serde(default)]
+    pub(crate) replay_atr_entry_gate: ReplayAtrEntryGateConfig,
     pub(crate) output_dir: std::path::PathBuf,
     pub(crate) output_formats: Vec<ReplaySweepOutputFormat>,
 }
@@ -369,6 +373,7 @@ impl Default for ReplaySweepSpec {
             execution_mode: ReplaySweepExecutionMode::default(),
             guardrails: ReplaySweepGuardrails::default(),
             replay_markov_orientation_gate: ReplayMarkovOrientationGateConfig::default(),
+            replay_atr_entry_gate: ReplayAtrEntryGateConfig::default(),
             output_dir: std::path::PathBuf::from("runs"),
             output_formats: default_output_formats(),
         }
@@ -400,6 +405,74 @@ pub(crate) struct ReplaySweepChildSpec {
     pub(crate) margin: Option<ReplayMarginConfig>,
     #[serde(default)]
     pub(crate) replay_markov_orientation_gate: ReplayMarkovOrientationGateConfig,
+    #[serde(default)]
+    pub(crate) replay_atr_entry_gate: ReplayAtrEntryGateConfig,
+}
+
+/// Research-only entry filter. ATR is measured on completed replay bars and
+/// converted to contract dollars using replay instrument metadata. The cost
+/// denominator uses the sweep fee schedule plus a configurable per-side
+/// slippage allowance; it does not alter fill prices or position exits.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub(crate) struct ReplayAtrEntryGateConfig {
+    pub(crate) enabled: bool,
+    pub(crate) atr_length: usize,
+    pub(crate) slope_lookback_bars: usize,
+    /// `true` accepts only rising ATR; `false` accepts only falling ATR.
+    pub(crate) require_expansion: Option<bool>,
+    /// Minimum ATR dollars divided by estimated round-trip execution cost.
+    pub(crate) minimum_atr_to_cost_ratio: Option<f64>,
+    /// Minimum ATR-change dollars divided by estimated round-trip execution cost.
+    pub(crate) minimum_slope_to_cost_ratio: Option<f64>,
+    /// Assumed slippage in ticks per side, used for gate normalization only.
+    pub(crate) slippage_ticks_per_side: f64,
+}
+
+impl Default for ReplayAtrEntryGateConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            atr_length: 14,
+            slope_lookback_bars: 5,
+            require_expansion: None,
+            minimum_atr_to_cost_ratio: None,
+            minimum_slope_to_cost_ratio: None,
+            slippage_ticks_per_side: 0.5,
+        }
+    }
+}
+
+impl ReplayAtrEntryGateConfig {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.atr_length == 0 || self.slope_lookback_bars == 0 {
+            bail!("replay ATR entry gate lengths must be greater than zero");
+        }
+        if !self.slippage_ticks_per_side.is_finite() || self.slippage_ticks_per_side < 0.0 {
+            bail!("replay ATR entry gate slippage must be finite and non-negative");
+        }
+        for (label, value) in [
+            ("minimum_atr_to_cost_ratio", self.minimum_atr_to_cost_ratio),
+            (
+                "minimum_slope_to_cost_ratio",
+                self.minimum_slope_to_cost_ratio,
+            ),
+        ] {
+            if value.is_some_and(|value| !value.is_finite() || value < 0.0) {
+                bail!("replay ATR entry gate {label} must be finite and non-negative");
+            }
+        }
+        if self.require_expansion.is_none()
+            && self.minimum_atr_to_cost_ratio.is_none()
+            && self.minimum_slope_to_cost_ratio.is_none()
+        {
+            bail!("enabled replay ATR entry gate requires at least one condition");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -459,6 +532,18 @@ impl ReplaySweepSpec {
             && self.execution_mode != ReplaySweepExecutionMode::PreparedCpu
         {
             bail!("replay Markov orientation gate requires execution_mode=prepared_cpu");
+        }
+        self.replay_atr_entry_gate.validate()?;
+        if self.replay_atr_entry_gate.enabled {
+            if self.execution_mode != ReplaySweepExecutionMode::PreparedCpu {
+                bail!("replay ATR entry gate requires execution_mode=prepared_cpu");
+            }
+            if self.base_strategy.kind != crate::strategy::StrategyKind::Native
+                || self.base_strategy.native_strategy
+                    != crate::strategy::NativeStrategyKind::EmaCross
+            {
+                bail!("replay ATR entry gate currently supports the native EMA crossover only");
+            }
         }
         if self.output_dir.as_os_str().is_empty() {
             bail!("output_dir cannot be empty");
@@ -823,6 +908,7 @@ impl ReplaySweepSpec {
                 initial_capital: self.initial_capital,
                 margin: self.margin.clone(),
                 replay_markov_orientation_gate: resolved_markov_orientation_gate,
+                replay_atr_entry_gate: self.replay_atr_entry_gate.clone(),
             });
         }
         if children.is_empty() && !self.constraints.is_empty() && combination_count > 0 {
@@ -1672,6 +1758,7 @@ mod tests {
             execution_mode: ReplaySweepExecutionMode::BatchCpu,
             guardrails: ReplaySweepGuardrails::default(),
             replay_markov_orientation_gate: ReplayMarkovOrientationGateConfig::default(),
+            replay_atr_entry_gate: ReplayAtrEntryGateConfig::default(),
             output_dir: "runs/ema-mes".into(),
             output_formats: vec![
                 ReplaySweepOutputFormat::JsonSummary,

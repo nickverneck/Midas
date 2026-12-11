@@ -15,6 +15,7 @@ use crate::broker::{
     ReplaySignalDiagnostic, transform_bars_for_candle_mode,
 };
 use crate::config::AppConfig;
+use crate::strategies::adaptive_gate::atr_series;
 use crate::strategies::adx::adx_series;
 use crate::strategies::ema_cross::{EmaCrossConfig, EmaCrossExecutionState};
 use crate::strategies::ema_crossover_gate::{
@@ -1071,6 +1072,14 @@ fn run_prepared_ema_candidate_with_adx_gate(
     } else {
         None
     };
+    let atr_gate_values = if child.replay_atr_entry_gate.enabled {
+        Some(atr_series(
+            &inputs.signal_bars,
+            child.replay_atr_entry_gate.atr_length,
+        ))
+    } else {
+        None
+    };
     let tick_size = replay
         .market_tick_size()
         .filter(|value| value.is_finite() && *value > 0.0)
@@ -1272,31 +1281,62 @@ fn run_prepared_ema_candidate_with_adx_gate(
         } else {
             false
         };
-        let target_qty = if force_flat_at_window_end {
+        let mut target_qty = if force_flat_at_window_end {
             Some(0)
         } else {
             signal.map(|direction| direction * strategy.order_qty.max(1))
         };
-        if target_qty.is_some_and(|target| target != 0)
-            && let Some(entry_session) = child.base_dataset_view.entry_session.as_ref()
-            && !entry_session.contains_timestamp(bar.ts_ns)?
-        {
-            append_diagnostic(
-                &mut state,
-                trace,
-                signal_bars,
-                signal_index,
-                diagnostic_history_offset,
-                current_qty,
-                strategy,
-                target_qty,
-                "blocked",
-                "outside configured daily entry window",
-                markov_decision.as_ref(),
-                effective_inverted,
-                direction_gate,
-            );
-            continue;
+        let outside_entry_window = child
+            .base_dataset_view
+            .entry_session
+            .as_ref()
+            .map(|entry_session| entry_session.contains_timestamp(bar.ts_ns))
+            .transpose()?
+            .is_some_and(|inside| !inside);
+        let entry_gate_reason = if target_qty.is_some_and(|target| target != 0) {
+            if outside_entry_window {
+                Some("outside configured daily entry window")
+            } else if let Some(atr_values) = atr_gate_values.as_deref()
+                && !replay_atr_entry_gate_allows(
+                    &child.replay_atr_entry_gate,
+                    atr_values,
+                    signal_index,
+                    replay,
+                    &child.primary_fee_schedule,
+                )
+            {
+                Some("replay ATR cost/expansion entry gate rejected signal")
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(reason) = entry_gate_reason {
+            let closes_existing_position = current_qty != 0
+                && target_qty.is_some_and(|target| target.signum() != current_qty.signum());
+            if closes_existing_position {
+                // A crossover that reverses an open position remains an exit
+                // outside entry conditions; the opposite position is omitted.
+                target_qty = Some(0);
+            } else {
+                append_diagnostic(
+                    &mut state,
+                    trace,
+                    signal_bars,
+                    signal_index,
+                    diagnostic_history_offset,
+                    current_qty,
+                    strategy,
+                    target_qty,
+                    "blocked",
+                    reason,
+                    markov_decision.as_ref(),
+                    effective_inverted,
+                    direction_gate,
+                );
+                continue;
+            }
         }
         if force_flat_at_window_end {
             if state.pending.is_none() {
@@ -1513,6 +1553,67 @@ fn run_prepared_ema_candidate_with_adx_gate(
         evaluation_rows_total,
         evaluation_rows_processed: processed.min(evaluation_rows_total),
     })
+}
+
+fn replay_atr_entry_gate_allows(
+    gate: &super::sweep::ReplayAtrEntryGateConfig,
+    atr_values: &[f64],
+    signal_index: usize,
+    replay: &ReplayState,
+    fee_schedule: &super::ReplayFeeSchedule,
+) -> bool {
+    if !gate.enabled {
+        return true;
+    }
+    let Some(atr) = atr_values
+        .get(signal_index)
+        .copied()
+        .filter(|value| value.is_finite())
+    else {
+        return false;
+    };
+    let lookback = gate.slope_lookback_bars.max(1);
+    let Some(previous_atr) = signal_index
+        .checked_sub(lookback)
+        .and_then(|index| atr_values.get(index))
+        .copied()
+        .filter(|value| value.is_finite())
+    else {
+        return false;
+    };
+    let Some(value_per_point) = replay.market_value_per_point() else {
+        return false;
+    };
+    let Some(tick_size) = replay.market_tick_size() else {
+        return false;
+    };
+    let tick_value = tick_size * value_per_point;
+    let round_trip_cost =
+        fee_schedule.total_per_contract() * 2.0 + gate.slippage_ticks_per_side * tick_value * 2.0;
+    if !round_trip_cost.is_finite() || round_trip_cost <= 0.0 {
+        return false;
+    }
+    let expanding = atr > previous_atr;
+    if let Some(require_expansion) = gate.require_expansion
+        && expanding != require_expansion
+    {
+        return false;
+    }
+    let atr_to_cost = atr * value_per_point / round_trip_cost;
+    if gate
+        .minimum_atr_to_cost_ratio
+        .is_some_and(|minimum| atr_to_cost < minimum)
+    {
+        return false;
+    }
+    let slope_to_cost = (atr - previous_atr) * value_per_point / round_trip_cost;
+    if gate
+        .minimum_slope_to_cost_ratio
+        .is_some_and(|minimum| slope_to_cost < minimum)
+    {
+        return false;
+    }
+    true
 }
 
 /// Run one HMA crossover candidate through the replay-only prepared kernel.
@@ -2375,6 +2476,7 @@ mod tests {
             initial_capital: defaults.initial_capital,
             margin: defaults.margin,
             replay_markov_orientation_gate: defaults.replay_markov_orientation_gate,
+            replay_atr_entry_gate: defaults.replay_atr_entry_gate,
         }
     }
 

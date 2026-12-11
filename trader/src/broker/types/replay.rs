@@ -15,7 +15,8 @@ use std::sync::{
 /// A recurring local-time weekday window used to restrict new replay entries.
 /// Market bars remain available outside the window so indicator history and
 /// protective exits see the full price path; `force_flat_at_end` optionally
-/// closes any remaining position at the first bar outside the window.
+/// closes any remaining position at the first bar outside the window. A window
+/// whose start is later than its end crosses midnight.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReplayDailySessionWindow {
     pub timezone: String,
@@ -27,13 +28,58 @@ pub struct ReplayDailySessionWindow {
     pub force_flat_at_end: bool,
 }
 
+#[cfg(test)]
+mod replay_daily_session_window_tests {
+    use super::ReplayDailySessionWindow;
+    use chrono::{DateTime, NaiveTime};
+
+    fn timestamp_ns(value: &str) -> i64 {
+        DateTime::parse_from_rfc3339(value)
+            .expect("RFC3339 timestamp")
+            .timestamp_nanos_opt()
+            .expect("nanosecond timestamp")
+    }
+
+    #[test]
+    fn overnight_window_tracks_exchange_weekday_across_dst() {
+        let window = ReplayDailySessionWindow {
+            timezone: "America/New_York".to_string(),
+            start_local: NaiveTime::from_hms_opt(18, 0, 0).expect("start time"),
+            end_local: NaiveTime::from_hms_opt(3, 0, 0).expect("end time"),
+            force_flat_at_end: false,
+        };
+
+        assert!(window.validate().is_ok());
+        assert!(
+            window
+                .contains_timestamp(timestamp_ns("2026-03-08T22:30:00Z"))
+                .unwrap()
+        );
+        assert!(
+            window
+                .contains_timestamp(timestamp_ns("2026-03-09T06:30:00Z"))
+                .unwrap()
+        );
+        assert!(
+            !window
+                .contains_timestamp(timestamp_ns("2026-03-06T23:30:00Z"))
+                .unwrap()
+        );
+        assert!(
+            !window
+                .contains_timestamp(timestamp_ns("2026-03-08T07:30:00Z"))
+                .unwrap()
+        );
+    }
+}
+
 impl ReplayDailySessionWindow {
     pub fn validate(&self) -> Result<()> {
         Tz::from_str(self.timezone.trim())
             .with_context(|| format!("daily session timezone is invalid: {}", self.timezone))?;
-        if self.start_local >= self.end_local {
+        if self.start_local == self.end_local {
             anyhow::bail!(
-                "daily session start {} must be before end {}",
+                "daily session start {} must differ from end {}",
                 self.start_local,
                 self.end_local
             );
@@ -49,9 +95,9 @@ impl ReplayDailySessionWindow {
     }
 
     pub fn contains_timestamp(&self, ts_ns: i64) -> Result<bool> {
-        if self.start_local >= self.end_local {
+        if self.start_local == self.end_local {
             anyhow::bail!(
-                "daily session start {} must be before end {}",
+                "daily session start {} must differ from end {}",
                 self.start_local,
                 self.end_local
             );
@@ -62,11 +108,33 @@ impl ReplayDailySessionWindow {
             return Ok(false);
         }
         let local = DateTime::<Utc>::from_timestamp_nanos(ts_ns).with_timezone(&timezone);
-        if matches!(local.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun) {
+        let time = local.time();
+        let inside = if self.start_local < self.end_local {
+            time >= self.start_local && time < self.end_local
+        } else {
+            time >= self.start_local || time < self.end_local
+        };
+        if !inside {
             return Ok(false);
         }
-        let time = local.time();
-        Ok(time >= self.start_local && time < self.end_local)
+
+        // Attribute an overnight window to the futures trading date on which
+        // it closes: Sunday evening belongs to Monday and Friday evening to
+        // Saturday (therefore filtered out). This follows the exchange's
+        // weekday calendar while the named timezone handles DST transitions.
+        let trading_date = if self.start_local > self.end_local && time >= self.start_local {
+            local
+                .date_naive()
+                .succ_opt()
+                .context("advance overnight trading date")?
+        } else {
+            local.date_naive()
+        };
+        let trading_weekday = trading_date.weekday();
+        Ok(!matches!(
+            trading_weekday,
+            chrono::Weekday::Sat | chrono::Weekday::Sun
+        ))
     }
 
     pub fn should_force_flat(&self, ts_ns: i64) -> Result<bool> {

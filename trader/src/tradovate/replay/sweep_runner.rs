@@ -1734,6 +1734,7 @@ mod tests {
             initial_capital: 10_000.0,
             margin: None,
             replay_markov_orientation_gate: Default::default(),
+            replay_atr_entry_gate: Default::default(),
         }
     }
 

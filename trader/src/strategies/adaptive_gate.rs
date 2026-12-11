@@ -1697,7 +1697,7 @@ fn higher_timeframe_context_series(
     output
 }
 
-fn atr_series(bars: &[Bar], period: usize) -> Vec<f64> {
+pub(crate) fn atr_series(bars: &[Bar], period: usize) -> Vec<f64> {
     let period = period.max(1);
     let mut tr = vec![f64::NAN; bars.len()];
     for idx in 0..bars.len() {
