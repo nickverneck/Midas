@@ -5,6 +5,11 @@
 //! paths are rooted in a short list of managed project directories.
 
 use super::strategy::{ActiveGate, reserve_job_gate};
+use arrow_array::{
+    Array, Int64Array, LargeStringArray, StringArray, TimestampMicrosecondArray,
+    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray,
+};
+use arrow_schema::DataType;
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Query, State},
@@ -12,6 +17,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use chrono::{DateTime, SecondsFormat, Utc};
+use parquet::arrow::{ProjectionMask, arrow_reader::ParquetRecordBatchReaderBuilder};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -251,6 +258,7 @@ pub(super) fn router() -> Router {
     let state = TRAINING_STATE.get_or_init(TrainingState::new).clone();
     Router::new()
         .route("/api/training", get(catalog))
+        .route("/api/training/dataset-preview", get(dataset_preview))
         .route("/api/training/results", get(training_results))
         .route("/api/training/jobs", post(submit))
         .route(
@@ -1107,6 +1115,238 @@ async fn catalog(State(state): State<TrainingState>) -> ApiResult<Json<Value>> {
     })))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DatasetPreviewQuery {
+    path: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DatasetPreview {
+    path: String,
+    row_count: u64,
+    first_timestamp: Option<String>,
+    last_timestamp: Option<String>,
+    first_timestamp_ns: Option<String>,
+    last_timestamp_ns: Option<String>,
+    timestamps_ordered: Option<bool>,
+    timestamp_column: Option<String>,
+    gaps_over_five_minutes: Option<u64>,
+    largest_gap_seconds: Option<u64>,
+    missing_timestamp_count: Option<u64>,
+}
+
+async fn dataset_preview(
+    State(state): State<TrainingState>,
+    Query(query): Query<DatasetPreviewQuery>,
+) -> ApiResult<Json<DatasetPreview>> {
+    let (file, relative) = validated_relative_input(
+        &state.root,
+        Some(&query.path),
+        &[
+            ".run/training",
+            "trader/.run/training",
+            "data/train",
+            "data/val",
+            "data/test",
+        ],
+        &["parquet"],
+        false,
+    )?;
+    if file.is_dir() {
+        return Err(bad("Choose one Parquet file to preview its row range."));
+    }
+    let preview = tokio::task::spawn_blocking(move || preview_parquet_dataset(&file))
+        .await
+        .map_err(|_| internal())?
+        .map_err(|error| bad(format!("Unable to preview this Parquet file: {error}")))?;
+    Ok(Json(DatasetPreview {
+        path: relative,
+        row_count: preview.row_count,
+        first_timestamp: preview.first_timestamp,
+        last_timestamp: preview.last_timestamp,
+        first_timestamp_ns: preview.first_timestamp_ns,
+        last_timestamp_ns: preview.last_timestamp_ns,
+        timestamps_ordered: preview.timestamps_ordered,
+        timestamp_column: preview.timestamp_column,
+        gaps_over_five_minutes: preview.gaps_over_five_minutes,
+        largest_gap_seconds: preview.largest_gap_seconds,
+        missing_timestamp_count: preview.missing_timestamp_count,
+    }))
+}
+
+fn preview_parquet_dataset(path: &FsPath) -> anyhow::Result<DatasetPreview> {
+    let file = File::open(path)?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
+    let row_count = builder.metadata().file_metadata().num_rows().max(0) as u64;
+    let schema = builder.schema();
+    let timestamp_index = ["ts_ns", "timestamp_ns", "timestamp"]
+        .iter()
+        .find_map(|name| {
+            schema
+                .fields()
+                .iter()
+                .position(|field| field.name().eq_ignore_ascii_case(name))
+        });
+    let Some(timestamp_index) = timestamp_index else {
+        return Ok(DatasetPreview {
+            path: String::new(),
+            row_count,
+            first_timestamp: None,
+            last_timestamp: None,
+            first_timestamp_ns: None,
+            last_timestamp_ns: None,
+            timestamps_ordered: None,
+            timestamp_column: None,
+            gaps_over_five_minutes: None,
+            largest_gap_seconds: None,
+            missing_timestamp_count: None,
+        });
+    };
+    let timestamp_column = schema.field(timestamp_index).name().to_string();
+    if matches!(schema.field(timestamp_index).data_type(), DataType::Int64)
+        && !["ts_ns", "timestamp_ns"]
+            .iter()
+            .any(|known_ns_name| timestamp_column.eq_ignore_ascii_case(known_ns_name))
+    {
+        return Ok(DatasetPreview {
+            path: String::new(),
+            row_count,
+            first_timestamp: None,
+            last_timestamp: None,
+            first_timestamp_ns: None,
+            last_timestamp_ns: None,
+            timestamps_ordered: None,
+            timestamp_column: Some(timestamp_column),
+            gaps_over_five_minutes: None,
+            largest_gap_seconds: None,
+            missing_timestamp_count: None,
+        });
+    }
+    let projection = ProjectionMask::roots(builder.parquet_schema(), [timestamp_index]);
+    let reader = builder
+        .with_projection(projection)
+        .with_batch_size(16_384)
+        .build()?;
+
+    let mut first_ns = None;
+    let mut last_ns = None;
+    let mut previous_ns = None;
+    let mut ordered = true;
+    let mut gaps_over_five_minutes = 0u64;
+    let mut largest_gap_ns = 0i128;
+    let mut missing_timestamp_count = 0u64;
+    for batch in reader {
+        let batch = batch?;
+        let column = batch.column(0);
+        for row in 0..batch.num_rows() {
+            let timestamp_ns = timestamp_ns(column.as_ref(), row, &timestamp_column)?;
+            let Some(timestamp_ns) = timestamp_ns else {
+                missing_timestamp_count = missing_timestamp_count.saturating_add(1);
+                continue;
+            };
+            first_ns.get_or_insert(timestamp_ns);
+            if previous_ns.is_some_and(|previous| timestamp_ns <= previous) {
+                ordered = false;
+            }
+            if let Some(previous) = previous_ns {
+                let gap_ns = i128::from(timestamp_ns) - i128::from(previous);
+                if gap_ns > 0 {
+                    largest_gap_ns = largest_gap_ns.max(gap_ns);
+                }
+                if gap_ns > 300_000_000_000 {
+                    gaps_over_five_minutes = gaps_over_five_minutes.saturating_add(1);
+                }
+            }
+            previous_ns = Some(timestamp_ns);
+            last_ns = Some(timestamp_ns);
+        }
+    }
+
+    Ok(DatasetPreview {
+        path: String::new(),
+        row_count,
+        first_timestamp: first_ns.map(format_timestamp_ns),
+        last_timestamp: last_ns.map(format_timestamp_ns),
+        first_timestamp_ns: first_ns.map(|timestamp| timestamp.to_string()),
+        last_timestamp_ns: last_ns.map(|timestamp| timestamp.to_string()),
+        timestamps_ordered: first_ns.map(|_| ordered),
+        timestamp_column: Some(timestamp_column),
+        gaps_over_five_minutes: first_ns.map(|_| gaps_over_five_minutes),
+        largest_gap_seconds: first_ns
+            .map(|_| (largest_gap_ns / 1_000_000_000).min(i128::from(u64::MAX)) as u64),
+        missing_timestamp_count: Some(missing_timestamp_count),
+    })
+}
+
+fn timestamp_ns(array: &dyn Array, row: usize, column: &str) -> anyhow::Result<Option<i64>> {
+    if array.is_null(row) {
+        return Ok(None);
+    }
+    let value =
+        match array.data_type() {
+            DataType::Int64
+                if ["ts_ns", "timestamp_ns"]
+                    .iter()
+                    .any(|name| column.eq_ignore_ascii_case(name)) =>
+            {
+                array
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .map(|values| values.value(row))
+            }
+            DataType::Timestamp(arrow_schema::TimeUnit::Nanosecond, _) => array
+                .as_any()
+                .downcast_ref::<TimestampNanosecondArray>()
+                .map(|values| values.value(row)),
+            DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, _) => array
+                .as_any()
+                .downcast_ref::<TimestampMicrosecondArray>()
+                .and_then(|values| values.value(row).checked_mul(1_000)),
+            DataType::Timestamp(arrow_schema::TimeUnit::Millisecond, _) => array
+                .as_any()
+                .downcast_ref::<TimestampMillisecondArray>()
+                .and_then(|values| values.value(row).checked_mul(1_000_000)),
+            DataType::Timestamp(arrow_schema::TimeUnit::Second, _) => array
+                .as_any()
+                .downcast_ref::<TimestampSecondArray>()
+                .and_then(|values| values.value(row).checked_mul(1_000_000_000)),
+            DataType::Utf8 => {
+                let text = array
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .map(|values| values.value(row));
+                return text.map(parse_timestamp_ns).transpose().map_err(|error| {
+                    anyhow::anyhow!("invalid {column} value at row {row}: {error}")
+                });
+            }
+            DataType::LargeUtf8 => {
+                let text = array
+                    .as_any()
+                    .downcast_ref::<LargeStringArray>()
+                    .map(|values| values.value(row));
+                return text.map(parse_timestamp_ns).transpose().map_err(|error| {
+                    anyhow::anyhow!("invalid {column} value at row {row}: {error}")
+                });
+            }
+            _ => None,
+        }
+        .ok_or_else(|| anyhow::anyhow!("unsupported timestamp type in column {column}"))?;
+    Ok(Some(value))
+}
+
+fn parse_timestamp_ns(value: &str) -> anyhow::Result<i64> {
+    let parsed = DateTime::parse_from_rfc3339(value)?;
+    parsed
+        .timestamp_nanos_opt()
+        .ok_or_else(|| anyhow::anyhow!("timestamp is outside the nanosecond range"))
+}
+
+fn format_timestamp_ns(value: i64) -> String {
+    DateTime::<Utc>::from_timestamp_nanos(value).to_rfc3339_opts(SecondsFormat::AutoSi, true)
+}
+
 async fn training_capabilities(root: &FsPath) -> Value {
     let cargo = cargo_binary();
     let cargo_available = matches!(
@@ -1433,7 +1673,9 @@ fn existing_runs(root: &FsPath) -> Vec<ExistingRun> {
                     ],
                     "rl" => &[
                         "rl_log.csv",
+                        "test_summary.json",
                         "training_stack.json",
+                        "protection_profiles.json",
                         "ppo_final.safetensors",
                         "ppo_final.pt",
                         "grpo_final.safetensors",
@@ -1837,6 +2079,9 @@ fn rl_result_data(run_dir: &FsPath) -> ApiResult<Value> {
         .filter_map(|point| point.eval_pnl.map(|value| (point, value)))
         .max_by(|left, right| left.1.total_cmp(&right.1));
     let last = history.last();
+    let protection_profiles =
+        read_optional_json(&run_dir.join("protection_profiles.json"), 64 * 1024);
+    let test_summary = read_optional_json(&run_dir.join("test_summary.json"), 64 * 1024);
     Ok(json!({
         "summary": {
             "algorithm": history.iter().find_map(|point| point.algorithm.clone()),
@@ -1852,6 +2097,8 @@ fn rl_result_data(run_dir: &FsPath) -> ApiResult<Value> {
             "finalEntropy": last.and_then(|point| point.entropy),
         },
         "history": history,
+        "protectionProfiles": protection_profiles,
+        "testSummary": test_summary,
     }))
 }
 
@@ -2026,6 +2273,16 @@ struct RlParams {
     backend: Option<String>,
     #[serde(default)]
     device: Option<String>,
+    #[serde(default)]
+    learn_exit_profiles: bool,
+    #[serde(default)]
+    slow_ema_context: bool,
+    #[serde(default)]
+    protection_contract_multiplier: Option<f64>,
+    #[serde(default)]
+    protection_margin_per_contract: Option<f64>,
+    #[serde(default)]
+    initial_balance: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2055,6 +2312,8 @@ struct SupervisedPrepareParams {
     bar_kind: Option<String>,
     #[serde(default)]
     bar_value: Option<f64>,
+    #[serde(default)]
+    bar_shape_confirmed: bool,
     #[serde(default)]
     round_trip_cost: Option<f64>,
     #[serde(default)]
@@ -2352,6 +2611,24 @@ fn prepare_launch(state: &TrainingState, body: SubmitBody, id: &str) -> ApiResul
             if !["ppo", "grpo"].contains(&algorithm) {
                 return Err(bad("algorithm must be ppo or grpo."));
             }
+            if params.learn_exit_profiles
+                && (!params
+                    .protection_contract_multiplier
+                    .is_some_and(|value| value.is_finite() && value > 0.0)
+                    || !params
+                        .protection_margin_per_contract
+                        .is_some_and(|value| value.is_finite() && value > 0.0)
+                    || !params
+                        .initial_balance
+                        .is_some_and(|value| value.is_finite() && value > 0.0))
+            {
+                return Err(bad(
+                    "learnExitProfiles requires positive protectionContractMultiplier, protectionMarginPerContract, and initialBalance values.",
+                ));
+            }
+            if params.slow_ema_context && !params.learn_exit_profiles {
+                return Err(bad("slowEmaContext requires learnExitProfiles."));
+            }
             let output_rel = format!(".run/training-webui/runs/rl-{id}");
             let output = create_run_dir(&state.root, &output_rel)?;
             let mut args = vec![
@@ -2370,6 +2647,22 @@ fn prepare_launch(state: &TrainingState, body: SubmitBody, id: &str) -> ApiResul
                 "--algorithm".into(),
                 algorithm.into(),
             ];
+            if params.learn_exit_profiles {
+                args.extend([
+                    "--learn-exit-profiles".into(),
+                    "--max-position".into(),
+                    "1".into(),
+                    "--protection-contract-multiplier".into(),
+                    params.protection_contract_multiplier.unwrap().to_string(),
+                    "--protection-margin-per-contract".into(),
+                    params.protection_margin_per_contract.unwrap().to_string(),
+                    "--initial-balance".into(),
+                    params.initial_balance.unwrap().to_string(),
+                ]);
+                if params.slow_ema_context {
+                    args.push("--slow-ema-context".into());
+                }
+            }
             let mut dataset_path = None;
             let mut train_dataset_path = None;
             let mut validation_dataset_path = None;
@@ -2476,6 +2769,11 @@ fn prepare_launch(state: &TrainingState, body: SubmitBody, id: &str) -> ApiResul
                 return Err(bad("Supervised preparation accepts one datasetPath."));
             }
             let params: SupervisedPrepareParams = parse_params(body.params)?;
+            if !params.bar_shape_confirmed {
+                return Err(bad(
+                    "Confirm that the selected file already contains the configured bars; supervised preparation does not resample bars.",
+                ));
+            }
             let (input, input_rel) = validated_relative_input(
                 &state.root,
                 body.dataset_path.as_deref(),
