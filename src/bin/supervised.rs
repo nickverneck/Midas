@@ -15,8 +15,8 @@ use midas_env::ml::{self, TrainerKind};
 use midas_env::supervised::{
     IndicatorKind, LabelMode, SUPERVISED_DATASET_SCHEMA, SUPERVISED_LABEL_SCHEMA,
     SupervisedBarFeatureRow, SupervisedBars, SupervisedConfig, SupervisedEvent,
-    TRAINING_BAR_DATASET_SCHEMA, prepare_bar_features, prepare_events,
-    standard_contract_multiplier, standard_tick_size,
+    TRAINING_BAR_DATASET_SCHEMA, causal_indicator_values, prepare_bar_features, prepare_events,
+    standard_contract_multiplier, standard_tick_size, vertically_mirror_bars,
 };
 use polars::prelude::{
     CsvReader, DataFrame, DataType, NamedFrom, ParquetReader, ParquetWriter, SerReader, Series,
@@ -32,6 +32,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[path = "supervised/signal_quality.rs"]
+mod signal_quality;
 #[path = "supervised/supervised_train.rs"]
 mod supervised_train;
 
@@ -57,6 +59,50 @@ enum Command {
     Evaluate(EvaluateArgs),
     /// Report backend/device availability without touching market data.
     Probe(ProbeArgs),
+    /// Analyze raw-tick crossover opportunity, excursions, costs, and bar construction.
+    SignalQuality(SignalQualityArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+struct SignalQualityArgs {
+    /// Raw Databento trade parquet. The final Aug 20–25 holdout is not included in the source.
+    #[arg(long)]
+    input: PathBuf,
+    /// Causal feature and crossover configuration.
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// New directory for this research run; existing artifacts are never overwritten.
+    #[arg(long)]
+    output_dir: PathBuf,
+    #[arg(long, default_value = "ES")]
+    instrument: String,
+    #[arg(long, default_value = "ESU6")]
+    contract: String,
+    #[arg(long)]
+    contract_multiplier: Option<f64>,
+    #[arg(long)]
+    round_trip_cost: Option<f64>,
+    #[arg(long)]
+    tick_size: Option<f64>,
+    /// Optional asymmetric triple-barrier take-profit distance in ATR units.
+    #[arg(long)]
+    take_profit_atr: Option<f64>,
+    /// Optional asymmetric triple-barrier stop-loss distance in ATR units.
+    #[arg(long)]
+    stop_loss_atr: Option<f64>,
+    /// Maximum bar horizon for triple-barrier outcomes (capped by session close).
+    #[arg(long, default_value_t = 100)]
+    max_holding_bars: usize,
+    /// Optional subset of schemes such as minute:1 or volume:500. Repeat to run several.
+    /// Defaults to every configured bar scheme.
+    #[arg(long = "scheme", action = clap::ArgAction::Append)]
+    schemes: Vec<String>,
+    /// Bootstrap resamples over complete sessions.
+    #[arg(long, default_value_t = 2000)]
+    bootstrap_samples: usize,
+    /// Deterministic bootstrap seed.
+    #[arg(long, default_value_t = 421)]
+    seed: u64,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -143,6 +189,11 @@ struct PrepareArgs {
 struct TrainArgs {
     #[arg(long)]
     input: PathBuf,
+    /// Additional prepared datasets with an identical feature and label
+    /// schema. Repeat for combined-market training; session dates remain in
+    /// the same chronological partition across markets.
+    #[arg(long = "additional-input", action = clap::ArgAction::Append)]
+    additional_inputs: Vec<PathBuf>,
     #[arg(long)]
     outdir: PathBuf,
     #[arg(long, default_value_t = 50)]
@@ -157,8 +208,41 @@ struct TrainArgs {
     device: String,
     #[arg(long, default_value = "cpu-linear")]
     backend: String,
+    /// Training objective. Economic value heads are experimental and currently
+    /// use the deterministic CPU linear backend.
+    #[arg(
+        long,
+        default_value = "cross-entropy",
+        value_parser = [
+            "cross-entropy",
+            "pnl-weighted-ce",
+            "regret-weighted-ce",
+            "expected-utility",
+            "huber-regression",
+            "multi-task-huber",
+            "quantile-regression"
+        ]
+    )]
+    objective: String,
+    /// Weight of the Huber value loss in multi-task-huber training.
+    #[arg(long, default_value_t = 1.0)]
+    economic_loss_weight: f64,
+    /// Huber transition in ATR-normalized net-PnL units.
+    #[arg(long, default_value_t = 1.0)]
+    huber_delta_atr: f64,
+    /// Clip economic target magnitude in ATR units before fitting.
+    #[arg(long, default_value_t = 5.0)]
+    target_clip_atr: f64,
+    /// Select Skip unless the predicted Normal or Inverted net outcome exceeds
+    /// this ATR-normalized profitability threshold.
+    #[arg(long, default_value_t = 0.0)]
+    expected_profit_threshold_atr: f64,
     #[arg(long)]
     resume_policy: Option<PathBuf>,
+    /// Initialize weights from another compatible supervised policy, then
+    /// fine-tune with a fresh optimizer on this dataset's training partition.
+    #[arg(long, conflicts_with = "resume_policy")]
+    initialize_policy: Option<PathBuf>,
     /// Trusted root used when regenerating the original source behind an
     /// event parquet. Defaults to the current working directory. A root
     /// outside that directory requires the explicit `--allow-external-source`
@@ -175,10 +259,45 @@ struct TrainArgs {
     /// intermediate checkpoint reporting.
     #[arg(long, default_value_t = 0)]
     checkpoint_every: usize,
+    /// Replace this fraction of chronological training rows with synthetic
+    /// vertical mirrors. Validation and holdout always remain original data.
+    /// Use 0.20, 0.40, and 0.50 for the staged augmentation screen.
+    #[arg(long, default_value_t = 0.0)]
+    mirror_fraction: f64,
+    /// subset preserves sample count; complete adds all original/mirrored
+    /// pairs; online randomly selects one side of each pair each epoch.
+    #[arg(long, default_value = "subset", value_parser = ["subset", "complete", "online"])]
+    mirror_mode: String,
+    /// For complete-pair runs, halve optimizer updates so the number of
+    /// example presentations approximately matches the original baseline.
+    #[arg(long)]
+    equal_compute: bool,
+    /// Jensen–Shannon probability consistency strength for agreeing mirrored
+    /// training labels. Zero disables regularization.
+    #[arg(long, default_value_t = 0.0)]
+    symmetry_weight: f64,
+    /// Probability consistency loss: js, mse, or symmetric-kl.
+    #[arg(long, default_value = "js", value_parser = ["js", "mse", "symmetric-kl"])]
+    symmetry_loss: String,
+    /// Compute separate original/mirrored consistency diagnostics on the
+    /// training pairs and validation pairs without changing either split's
+    /// primary metrics or training objective.
+    #[arg(long)]
+    diagnose_symmetry: bool,
     #[arg(long, default_value_t = 0.60)]
     train_fraction: f64,
     #[arg(long, default_value_t = 0.20)]
     validation_fraction: f64,
+    /// Preserve the chronological holdout in policy provenance but do not
+    /// evaluate it during model selection. It can be opened later with the
+    /// evaluate command after a configuration is frozen.
+    #[arg(long)]
+    defer_holdout_evaluation: bool,
+    /// Fraction of chronological training sessions to use. Validation and
+    /// holdout partitions remain unchanged; use this to compare transfer
+    /// sample efficiency against training from scratch.
+    #[arg(long, default_value_t = 1.0)]
+    train_sample_fraction: f64,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -205,6 +324,26 @@ struct EvaluateArgs {
     /// split boundaries; `all` evaluates every row in the input artifact.
     #[arg(long, default_value = "all", value_parser = ["all", "train", "validation", "holdout"])]
     split: String,
+    /// Replay selected policy actions on raw trades even when no protective
+    /// brackets are supplied. Add any stop/target/trailing ATR options to
+    /// enable protective exits in the same simulator.
+    #[arg(long)]
+    tick_replay: bool,
+    /// Enable raw-trade sequence replay with a stop loss at this multiple of
+    /// the causal ATR recorded at the crossover. Requires a dataset prepared
+    /// from raw trades and at least one protective threshold.
+    #[arg(long)]
+    stop_loss_atr: Option<f64>,
+    /// Optional take-profit distance in causal ATR units.
+    #[arg(long)]
+    take_profit_atr: Option<f64>,
+    /// Optional trailing-stop distance in causal ATR units.
+    #[arg(long)]
+    trailing_stop_atr: Option<f64>,
+    /// Adverse slippage applied on each market entry and exit in the optional
+    /// raw-trade protective replay.
+    #[arg(long, default_value_t = 1.0)]
+    protective_slippage_ticks_per_side: f64,
     /// Trusted root used when regenerating the original source behind an
     /// event parquet. Defaults to the current working directory.
     #[arg(long, value_name = "DIR")]
@@ -258,6 +397,11 @@ struct PrepareSummary {
 #[derive(Debug, Clone)]
 struct LoadedSource {
     bars: SupervisedBars,
+    raw_trades: Option<RawTradeData>,
+    /// Exclusive raw-trade index that completed each reconstructed bar.
+    /// This lets augmentation crop a complete training bar without relying
+    /// on timestamps, which can repeat or be synthetic for non-time bars.
+    raw_trade_bar_end_indices: Option<Vec<usize>>,
     timestamp_source: String,
     timestamp_unit: String,
     timestamp_timezone: String,
@@ -268,6 +412,27 @@ struct LoadedSource {
     source_row_count: usize,
 }
 
+#[derive(Debug, Clone)]
+struct RawTradeData {
+    timestamp_ns: Vec<i64>,
+    price: Vec<f64>,
+    size: Vec<f64>,
+}
+
+fn raw_trade_prefix_len_for_bar(
+    bar_end_indices: &[usize],
+    bar_index: usize,
+    raw_trade_count: usize,
+) -> Result<usize> {
+    let end = *bar_end_indices
+        .get(bar_index)
+        .ok_or_else(|| anyhow::anyhow!("bar has no raw-trade boundary"))?;
+    if end == 0 || end > raw_trade_count {
+        bail!("bar raw-trade boundary is outside the source range");
+    }
+    Ok(end)
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
@@ -275,6 +440,7 @@ fn main() -> Result<()> {
         Command::Train(args) => train(args),
         Command::Evaluate(args) => evaluate(args),
         Command::Probe(args) => probe(args),
+        Command::SignalQuality(args) => signal_quality::run(args),
     }
 }
 
@@ -670,13 +836,19 @@ fn aggregate_databento_trades(
     if timestamps.windows(2).any(|window| window[1] < window[0]) {
         bail!("raw Databento timestamps must be non-decreasing");
     }
+    let raw_trades = RawTradeData {
+        timestamp_ns: timestamps.clone(),
+        price: prices.clone(),
+        size: sizes.clone(),
+    };
     if matches!(kind.as_str(), "range") {
         let tick_size = tick_size.ok_or_else(|| {
             anyhow::anyhow!(
                 "raw range aggregation requires --tick-size or a recognized GC/ES/NQ instrument/contract"
             )
         })?;
-        let bars = aggregate_range_trades(&timestamps, &prices, &sizes, tick_size, bar_value)?;
+        let (bars, raw_trade_bar_end_indices) =
+            aggregate_range_trades(&timestamps, &prices, &sizes, tick_size, bar_value)?;
         if bars.len() < 2 {
             bail!("raw Databento source produced fewer than two range bars");
         }
@@ -689,6 +861,8 @@ fn aggregate_databento_trades(
                 close: bars.iter().map(|row| row.4).collect(),
                 volume: bars.iter().map(|row| row.5).collect(),
             },
+            raw_trades: Some(raw_trades.clone()),
+            raw_trade_bar_end_indices: Some(raw_trade_bar_end_indices),
             timestamp_source: format!("databento_{timestamp_source}_range_ticks"),
             timestamp_unit,
             timestamp_timezone: timezone_name.to_string(),
@@ -706,6 +880,7 @@ fn aggregate_databento_trades(
         }
         let ticks_per_bar = ticks_per_bar as usize;
         let mut rows: Vec<(i64, f64, f64, f64, f64, f64)> = Vec::new();
+        let mut raw_trade_bar_end_indices = Vec::new();
         for (index, ((timestamp, price), size)) in timestamps
             .iter()
             .zip(prices.iter())
@@ -720,6 +895,7 @@ fn aggregate_databento_trades(
                 last.5 += *size;
             } else {
                 rows.push((*timestamp, *price, *price, *price, *price, *size));
+                raw_trade_bar_end_indices.push(((bar_index + 1) * ticks_per_bar).min(prices.len()));
             }
         }
         make_timestamps_strictly_increasing(&mut rows);
@@ -735,6 +911,8 @@ fn aggregate_databento_trades(
                 close: rows.iter().map(|row| row.4).collect(),
                 volume: rows.iter().map(|row| row.5).collect(),
             },
+            raw_trades: Some(raw_trades.clone()),
+            raw_trade_bar_end_indices: Some(raw_trade_bar_end_indices),
             timestamp_source: format!("databento_{timestamp_source}_tick_count"),
             timestamp_unit,
             timestamp_timezone: timezone_name.to_string(),
@@ -753,9 +931,15 @@ fn aggregate_databento_trades(
             bail!("raw volume bars require a size column");
         }
         let mut rows: Vec<(i64, f64, f64, f64, f64, f64)> = Vec::new();
+        let mut raw_trade_bar_end_indices = Vec::new();
         let mut current: Option<(i64, f64, f64, f64, f64, f64)> = None;
         let mut current_volume = 0.0;
-        for ((timestamp, price), size) in timestamps.iter().zip(prices.iter()).zip(sizes.iter()) {
+        for (trade_index, ((timestamp, price), size)) in timestamps
+            .iter()
+            .zip(prices.iter())
+            .zip(sizes.iter())
+            .enumerate()
+        {
             let mut remaining = size.max(0.0);
             while remaining > 0.0 {
                 if current.is_none() {
@@ -775,12 +959,14 @@ fn aggregate_databento_trades(
                 remaining -= consumed;
                 if current_volume >= bar_value - 1e-9 {
                     rows.push(current.take().expect("volume bar exists"));
+                    raw_trade_bar_end_indices.push(trade_index + 1);
                     current_volume = 0.0;
                 }
             }
         }
         if let Some(bar) = current {
             rows.push(bar);
+            raw_trade_bar_end_indices.push(timestamps.len());
         }
         make_timestamps_strictly_increasing(&mut rows);
         if rows.len() < 2 {
@@ -795,6 +981,8 @@ fn aggregate_databento_trades(
                 close: rows.iter().map(|row| row.4).collect(),
                 volume: rows.iter().map(|row| row.5).collect(),
             },
+            raw_trades: Some(raw_trades.clone()),
+            raw_trade_bar_end_indices: Some(raw_trade_bar_end_indices),
             timestamp_source: format!("databento_{timestamp_source}_volume"),
             timestamp_unit,
             timestamp_timezone: timezone_name.to_string(),
@@ -811,7 +999,13 @@ fn aggregate_databento_trades(
     }
     let interval_ns = interval_ns as i64;
     let mut rows: Vec<(i64, f64, f64, f64, f64, f64)> = Vec::new();
-    for ((timestamp, price), size) in timestamps.iter().zip(prices.iter()).zip(sizes.iter()) {
+    let mut raw_trade_bar_end_indices = Vec::new();
+    for (trade_index, ((timestamp, price), size)) in timestamps
+        .iter()
+        .zip(prices.iter())
+        .zip(sizes.iter())
+        .enumerate()
+    {
         let bucket = timestamp.div_euclid(interval_ns) * interval_ns;
         if let Some(last) = rows.last_mut() {
             if bucket < last.0 {
@@ -822,10 +1016,14 @@ fn aggregate_databento_trades(
                 last.3 = last.3.min(*price);
                 last.4 = *price;
                 last.5 += *size;
+                *raw_trade_bar_end_indices
+                    .last_mut()
+                    .expect("time bar has a raw-trade end index") = trade_index + 1;
                 continue;
             }
         }
         rows.push((bucket, *price, *price, *price, *price, *size));
+        raw_trade_bar_end_indices.push(trade_index + 1);
     }
     if rows.len() < 2 {
         bail!("raw Databento source produced fewer than two bars");
@@ -839,6 +1037,8 @@ fn aggregate_databento_trades(
             close: rows.iter().map(|row| row.4).collect(),
             volume: rows.iter().map(|row| row.5).collect(),
         },
+        raw_trades: Some(raw_trades),
+        raw_trade_bar_end_indices: Some(raw_trade_bar_end_indices),
         timestamp_source: format!("databento_{timestamp_source}_{kind}_bucket"),
         timestamp_unit,
         timestamp_timezone: timezone_name.to_string(),
@@ -848,6 +1048,83 @@ fn aggregate_databento_trades(
         volume_present: size_present,
         source_row_count: df.height(),
     })
+}
+
+fn mirror_and_reaggregate_raw_trades(
+    trades: &RawTradeData,
+    reference_price: f64,
+    tick_size: Option<f64>,
+    timezone_name: &str,
+    bar_kind: &str,
+    bar_value: f64,
+) -> Result<SupervisedBars> {
+    if trades.timestamp_ns.len() != trades.price.len()
+        || trades.price.len() != trades.size.len()
+        || trades.timestamp_ns.is_empty()
+    {
+        bail!("raw trade mirror input has empty or inconsistent columns");
+    }
+    let prices = trades
+        .price
+        .iter()
+        .enumerate()
+        .map(|(index, price)| {
+            if !price.is_finite() {
+                bail!("raw trade mirror price at row {index} is non-finite");
+            }
+            let reflected = if let Some(tick) = tick_size {
+                if !tick.is_finite() || tick <= 0.0 || !reference_price.is_finite() {
+                    bail!("raw trade mirror reference and tick size must be finite and positive");
+                }
+                let reference_ticks = exact_price_ticks(reference_price, tick, "reference")?;
+                let price_ticks = exact_price_ticks(*price, tick, "trade")?;
+                let reflected_ticks = reference_ticks
+                    .checked_mul(2)
+                    .and_then(|twice| twice.checked_sub(price_ticks))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("mirrored raw trade exceeds tick-count range")
+                    })?;
+                reflected_ticks as f64 * tick
+            } else {
+                2.0 * reference_price - price
+            };
+            if !reflected.is_finite() || reflected <= 0.0 {
+                bail!("mirrored raw trade price at row {index} is invalid");
+            }
+            Ok(reflected)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if trades.timestamp_ns.windows(2).any(|pair| pair[1] < pair[0]) {
+        bail!("raw trade mirror timestamps must remain chronological");
+    }
+    let frame = DataFrame::new(vec![
+        Series::new("timestamp_ns".into(), trades.timestamp_ns.clone()).into(),
+        Series::new("price".into(), prices).into(),
+        Series::new("size".into(), trades.size.clone()).into(),
+    ])?;
+    Ok(aggregate_databento_trades(
+        &frame,
+        Some("ns"),
+        false,
+        timezone_name,
+        bar_kind,
+        bar_value,
+        Some(1.0),
+        tick_size,
+    )?
+    .bars)
+}
+
+fn exact_price_ticks(price: f64, tick_size: f64, label: &str) -> Result<i128> {
+    let ticks = price / tick_size;
+    if !ticks.is_finite() || ticks.abs() > 9_007_199_254_740_991.0 {
+        bail!("raw trade {label} is outside the supported tick-count range");
+    }
+    let rounded = ticks.round();
+    if (ticks - rounded).abs() > 1e-6 {
+        bail!("raw trade {label} price {price} is not aligned to tick size {tick_size}");
+    }
+    Ok(rounded as i128)
 }
 
 /// Derive range bars from an ordered raw trade stream.  This mirrors Trader's
@@ -862,7 +1139,7 @@ fn aggregate_range_trades(
     sizes: &[f64],
     tick_size: f64,
     bar_value: f64,
-) -> Result<Vec<(i64, f64, f64, f64, f64, f64)>> {
+) -> Result<(Vec<(i64, f64, f64, f64, f64, f64)>, Vec<usize>)> {
     if !tick_size.is_finite() || tick_size <= 0.0 {
         bail!("range tick_size must be finite and positive");
     }
@@ -879,9 +1156,12 @@ fn aggregate_range_trades(
 
     // (timestamp, open, high, low, close, volume)
     let mut output = Vec::new();
+    let mut raw_trade_bar_end_indices = Vec::new();
     let mut current: Option<(i64, f64, f64, f64, f64, f64)> = None;
     const EPSILON: f64 = 1e-9;
-    for ((timestamp, price), size) in timestamps.iter().zip(prices).zip(sizes) {
+    for (trade_index, ((timestamp, price), size)) in
+        timestamps.iter().zip(prices).zip(sizes).enumerate()
+    {
         if !price.is_finite() || *timestamp == i64::MIN {
             bail!("raw range trade contains an invalid timestamp or price");
         }
@@ -908,6 +1188,7 @@ fn aggregate_range_trades(
                 current_bar.4 = close;
                 current_bar.0 = *timestamp;
                 output.push(current_bar);
+                raw_trade_bar_end_indices.push(trade_index + 1);
                 current_bar = (*timestamp, close, close, close, close, 0.0);
                 if *price <= close + EPSILON {
                     break;
@@ -920,6 +1201,7 @@ fn aggregate_range_trades(
                 current_bar.4 = close;
                 current_bar.0 = *timestamp;
                 output.push(current_bar);
+                raw_trade_bar_end_indices.push(trade_index + 1);
                 current_bar = (*timestamp, close, close, close, close, 0.0);
                 if *price >= close - EPSILON {
                     break;
@@ -936,9 +1218,10 @@ fn aggregate_range_trades(
     }
     if let Some(current) = current {
         output.push(current);
+        raw_trade_bar_end_indices.push(timestamps.len());
     }
     make_timestamps_strictly_increasing(&mut output);
-    Ok(output)
+    Ok((output, raw_trade_bar_end_indices))
 }
 
 fn make_timestamps_strictly_increasing(rows: &mut [(i64, f64, f64, f64, f64, f64)]) {
@@ -1062,6 +1345,8 @@ fn load_ninja_last_text(
             close: rows.iter().map(|row| row.4).collect(),
             volume: vec![0.0; rows.len()],
         },
+        raw_trades: None,
+        raw_trade_bar_end_indices: None,
         timestamp_source: "ninjatrader_last_text_minute_bucket".to_string(),
         timestamp_unit: "ns".to_string(),
         timestamp_timezone: timezone_name.to_string(),
@@ -1107,7 +1392,12 @@ fn retain_complete_sessions(
         // interval. Five minutes allows the same convention for sparse bars
         // without accepting a clearly truncated session.
         let threshold = end - Duration::minutes(5);
-        if local.time() >= threshold {
+        // `session_id` assigns timestamps at or after `session_start_hour` to
+        // the next session. Requiring the timestamp to be no later than the
+        // configured close prevents a truncated evening tail (for example
+        // Sunday 19:47 ET) from being mistaken for a completed session just
+        // because it is later than 16:55 ET.
+        if local.time() >= threshold && local.time() <= end {
             complete.insert(event.session_id.clone());
         }
     }
@@ -1610,6 +1900,8 @@ fn load_dataframe(
     bars.validate()?;
     Ok(LoadedSource {
         bars,
+        raw_trades: None,
+        raw_trade_bar_end_indices: None,
         timestamp_source,
         timestamp_unit,
         timestamp_timezone: timezone_name.to_string(),
@@ -2391,6 +2683,76 @@ mod tests {
         path
     }
 
+    fn terminal_event(session_id: &str) -> SupervisedEvent {
+        SupervisedEvent {
+            event_id: 0,
+            session_id: session_id.to_string(),
+            session_event_index: 0,
+            row_idx: 0,
+            timestamp_ns: 1,
+            raw_direction: 1,
+            decision_price: 1.0,
+            interval_end_price: 1.0,
+            interval_end_row_idx: 0,
+            terminal_event: true,
+            features: BTreeMap::new(),
+            action_value_normal: 0.0,
+            action_value_skip: 0.0,
+            action_value_invert: 0.0,
+            label_action: 0,
+            label_name: "skip".to_string(),
+            oracle_position_before: 0,
+            oracle_position_after: 0,
+            oracle_value: 0.0,
+        }
+    }
+
+    fn terminal_bar_at(local_time: &str) -> SupervisedBars {
+        let timestamp_ns = DateTime::parse_from_rfc3339(&format!("2026-08-03T{local_time}-04:00"))
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        SupervisedBars {
+            open: vec![100.0],
+            high: vec![101.0],
+            low: vec![99.0],
+            close: vec![100.0],
+            volume: vec![10.0],
+            timestamp_ns: vec![timestamp_ns],
+        }
+    }
+
+    #[test]
+    fn complete_session_filter_rejects_after_close_and_truncated_evening_tail() {
+        let config = SupervisedConfig::default();
+        assert_eq!(
+            retain_complete_sessions(
+                vec![terminal_event("2026-08-02")],
+                &terminal_bar_at("16:55:00"),
+                &config
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+        for (local_time, session_id) in [
+            ("16:54:59", "2026-08-02"),
+            ("17:00:01", "2026-08-03"),
+            ("19:47:00", "2026-08-03"),
+        ] {
+            assert!(
+                retain_complete_sessions(
+                    vec![terminal_event(session_id)],
+                    &terminal_bar_at(local_time),
+                    &config
+                )
+                .unwrap()
+                .is_empty(),
+                "{local_time} must not count as a completed session"
+            );
+        }
+    }
+
     #[test]
     fn parses_naive_ninjatrader_timestamp_in_configured_timezone() {
         let tz = "America/New_York".parse::<Tz>().unwrap();
@@ -2437,7 +2799,7 @@ mod tests {
 
     #[test]
     fn range_aggregation_emits_replay_style_boundaries() {
-        let rows = aggregate_range_trades(
+        let (rows, trade_ends) = aggregate_range_trades(
             &[1, 2, 3, 4],
             &[100.0, 100.5, 101.0, 102.5],
             &[1.0, 1.0, 1.0, 1.0],
@@ -2454,6 +2816,78 @@ mod tests {
         assert_eq!(rows[1].5, 1.0);
         assert_eq!(rows[2].4, 102.5);
         assert!(rows.windows(2).all(|window| window[1].0 > window[0].0));
+        assert_eq!(trade_ends, vec![3, 4, 4]);
+    }
+
+    #[test]
+    fn range_split_crop_keeps_the_full_training_bar_without_future_ticks() {
+        let trades = RawTradeData {
+            timestamp_ns: vec![1, 2, 3, 4, 5],
+            price: vec![100.0, 100.5, 101.0, 102.0, 103.0],
+            size: vec![1.0; 5],
+        };
+        let (original_rows, trade_ends) =
+            aggregate_range_trades(&trades.timestamp_ns, &trades.price, &trades.size, 0.5, 2.0)
+                .unwrap();
+        // The first completed range bar ends at tick 3. The training prefix
+        // must include that whole tick, while excluding later ticks.
+        let retained = raw_trade_prefix_len_for_bar(&trade_ends, 0, trades.price.len()).unwrap();
+        assert_eq!(retained, 3);
+        assert_eq!(trades.price[retained..], [102.0, 103.0]);
+        let endpoint_bar = original_rows[0];
+        let cropped = RawTradeData {
+            timestamp_ns: trades.timestamp_ns[..retained].to_vec(),
+            price: trades.price[..retained].to_vec(),
+            size: trades.size[..retained].to_vec(),
+        };
+        let rebuilt =
+            mirror_and_reaggregate_raw_trades(&cropped, 100.0, Some(0.5), "UTC", "range", 2.0)
+                .unwrap();
+        assert_eq!(rebuilt.timestamp_ns[0], endpoint_bar.0);
+        assert_eq!(rebuilt.open[0], 200.0 - endpoint_bar.1);
+        assert_eq!(rebuilt.high[0], 200.0 - endpoint_bar.3);
+        assert_eq!(rebuilt.low[0], 200.0 - endpoint_bar.2);
+        assert_eq!(rebuilt.close[0], 200.0 - endpoint_bar.4);
+        assert_eq!(rebuilt.volume[0], endpoint_bar.5);
+    }
+
+    #[test]
+    fn raw_tick_mirroring_rebuilds_tick_volume_and_range_bars() {
+        let trades = RawTradeData {
+            timestamp_ns: (1..=9).collect(),
+            price: vec![100.0, 100.5, 101.0, 100.5, 100.0, 99.5, 100.0, 100.5, 101.0],
+            size: vec![1.0; 9],
+        };
+        let frame = DataFrame::new(vec![
+            Series::new("timestamp_ns".into(), trades.timestamp_ns.clone()).into(),
+            Series::new("price".into(), trades.price.clone()).into(),
+            Series::new("size".into(), trades.size.clone()).into(),
+        ])
+        .unwrap();
+        for bar_kind in ["tick", "volume", "range"] {
+            let original = aggregate_databento_trades(
+                &frame,
+                Some("ns"),
+                false,
+                "UTC",
+                bar_kind,
+                2.0,
+                Some(1.0),
+                Some(0.5),
+            )
+            .unwrap()
+            .bars;
+            let rebuilt =
+                mirror_and_reaggregate_raw_trades(&trades, 100.0, Some(0.5), "UTC", bar_kind, 2.0)
+                    .unwrap();
+            let expected = vertically_mirror_bars(&original, 100.0, Some(0.5)).unwrap();
+            assert_eq!(rebuilt.timestamp_ns, expected.timestamp_ns, "{bar_kind}");
+            assert_eq!(rebuilt.open, expected.open, "{bar_kind}");
+            assert_eq!(rebuilt.high, expected.high, "{bar_kind}");
+            assert_eq!(rebuilt.low, expected.low, "{bar_kind}");
+            assert_eq!(rebuilt.close, expected.close, "{bar_kind}");
+            assert_eq!(rebuilt.volume, expected.volume, "{bar_kind}");
+        }
     }
 
     #[test]
@@ -2554,6 +2988,8 @@ mod tests {
                 volume: vec![1.0, 1.0],
                 timestamp_ns: vec![1, 2],
             },
+            raw_trades: None,
+            raw_trade_bar_end_indices: None,
             timestamp_source: "test".to_string(),
             timestamp_unit: "ns".to_string(),
             timestamp_timezone: "UTC".to_string(),

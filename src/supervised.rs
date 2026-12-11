@@ -259,6 +259,11 @@ pub struct DerivedFeatureConfig {
     /// volatility-regime feature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub atr_ratio_slow_period: Option<usize>,
+    /// Optional causal ATR expansion/compression feature family. The default
+    /// period set is 5/10/14 against 30/50/100 bars, with 100 and 500 bar
+    /// trailing percentile windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub atr_regime: Option<AtrRegimeConfig>,
     /// Add explicit cross-direction interactions for the linear baseline.
     /// These let a logistic model learn that the same regime state can imply
     /// different normal/invert choices for bullish and bearish crosses.
@@ -269,6 +274,45 @@ pub struct DerivedFeatureConfig {
     /// crossover cannot contribute its own post-transition bars.
     #[serde(default, skip_serializing_if = "is_empty_usize_vec")]
     pub regime_persistence_lookbacks: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AtrRegimeConfig {
+    #[serde(default = "default_atr_fast_periods")]
+    pub fast_periods: Vec<usize>,
+    #[serde(default = "default_atr_slow_periods")]
+    pub slow_periods: Vec<usize>,
+    #[serde(default = "default_atr_percentile_windows")]
+    pub percentile_windows: Vec<usize>,
+    #[serde(default = "default_atr_regime_slope_lookback")]
+    pub slope_lookback: usize,
+}
+
+impl Default for AtrRegimeConfig {
+    fn default() -> Self {
+        Self {
+            fast_periods: default_atr_fast_periods(),
+            slow_periods: default_atr_slow_periods(),
+            percentile_windows: default_atr_percentile_windows(),
+            slope_lookback: default_atr_regime_slope_lookback(),
+        }
+    }
+}
+
+fn default_atr_fast_periods() -> Vec<usize> {
+    vec![5, 10, 14]
+}
+
+fn default_atr_slow_periods() -> Vec<usize> {
+    vec![30, 50, 100]
+}
+
+fn default_atr_percentile_windows() -> Vec<usize> {
+    vec![100, 500]
+}
+
+fn default_atr_regime_slope_lookback() -> usize {
+    3
 }
 
 impl DerivedFeatureConfig {
@@ -568,6 +612,11 @@ pub struct SupervisedConfig {
     /// is accidentally added.
     #[serde(default, skip_serializing_if = "is_false")]
     pub require_dimensionless_features: bool,
+    /// Optional experiment frame that multiplies sign-sensitive features by
+    /// the triggering EMA crossover direction. `raw_direction` remains
+    /// available so the classifier can retain directional asymmetries.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub crossover_relative_directional_features: bool,
     /// Hindsight action set. The default preserves the original three-class
     /// normal/skip/invert labeler; normal-invert excludes skip from selection.
     #[serde(default, skip_serializing_if = "label_mode_is_default")]
@@ -615,6 +664,7 @@ impl Default for SupervisedConfig {
             round_trip_cost: 0.0,
             include_raw_direction: true,
             require_dimensionless_features: false,
+            crossover_relative_directional_features: false,
             label_mode: LabelMode::default(),
         }
     }
@@ -719,6 +769,47 @@ impl SupervisedConfig {
         {
             bail!("atr_ratio_slow_period must be greater than zero");
         }
+        if let Some(atr_regime) = &self.derived_features.atr_regime {
+            if atr_regime.fast_periods.is_empty()
+                || atr_regime.slow_periods.is_empty()
+                || atr_regime.percentile_windows.is_empty()
+                || atr_regime.slope_lookback == 0
+                || atr_regime
+                    .fast_periods
+                    .iter()
+                    .chain(&atr_regime.slow_periods)
+                    .chain(&atr_regime.percentile_windows)
+                    .any(|period| *period == 0)
+            {
+                bail!(
+                    "ATR regime periods, percentile windows, and slope lookback must be positive and non-empty"
+                );
+            }
+            let mut periods = BTreeSet::new();
+            if atr_regime
+                .fast_periods
+                .iter()
+                .chain(&atr_regime.slow_periods)
+                .any(|period| !periods.insert(*period))
+            {
+                bail!("ATR regime fast and slow periods must not contain duplicates");
+            }
+            if atr_regime
+                .fast_periods
+                .iter()
+                .any(|fast| atr_regime.slow_periods.iter().any(|slow| fast >= slow))
+            {
+                bail!("every ATR regime fast period must be shorter than every slow period");
+            }
+            let mut windows = BTreeSet::new();
+            if atr_regime
+                .percentile_windows
+                .iter()
+                .any(|period| !windows.insert(*period))
+            {
+                bail!("ATR regime percentile windows must not contain duplicates");
+            }
+        }
         let names = self.feature_names();
         let unique = names.iter().collect::<BTreeSet<_>>();
         if unique.len() != names.len() {
@@ -811,6 +902,27 @@ impl SupervisedConfig {
         if let Some(period) = self.derived_features.atr_ratio_slow_period {
             names.push(format!("atr_{}_over_atr_{}", self.atr_period, period));
         }
+        if let Some(regime) = &self.derived_features.atr_regime {
+            for fast in &regime.fast_periods {
+                for slow in &regime.slow_periods {
+                    let prefix = format!("atr_ratio_{fast}_{slow}");
+                    names.extend([
+                        prefix.clone(),
+                        format!("{prefix}_slope"),
+                        format!("{prefix}_acceleration"),
+                        format!("{prefix}_cross_direction"),
+                        format!("{prefix}_expansion_bars"),
+                        format!("{prefix}_compression_bars"),
+                        format!("{prefix}_bars_since_cross"),
+                        format!("{prefix}_expansion_magnitude"),
+                        format!("{prefix}_compression_magnitude"),
+                    ]);
+                }
+                for window in &regime.percentile_windows {
+                    names.push(format!("atr_{fast}_percentile_{window}"));
+                }
+            }
+        }
         if self.derived_features.include_direction_interactions {
             for name in direction_interaction_names() {
                 names.push(name.to_string());
@@ -899,6 +1011,111 @@ impl SupervisedBars {
     }
 }
 
+/// Reflect one chronological OHLCV segment vertically around a fixed,
+/// causally available reference price. The caller chooses the segment and its
+/// reference (normally the first observed price for a single instrument / set
+/// of contract-continuous bars); this function never reverses timestamps or
+/// derives the reference from future extrema.
+///
+/// When `tick_size` is supplied, all source prices and the reference must lie
+/// on the same tick grid. Mirrored values are rounded only to remove floating
+/// point representation noise, then validated against that grid. A mirror
+/// does not invent bid/ask volume or order-book data: `SupervisedBars` only
+/// contains OHLCV.
+pub fn vertically_mirror_bars(
+    bars: &SupervisedBars,
+    reference_price: f64,
+    tick_size: Option<f64>,
+) -> Result<SupervisedBars> {
+    bars.validate()?;
+    if !reference_price.is_finite() {
+        bail!("mirror reference price must be finite");
+    }
+    if tick_size.is_some_and(|tick| !tick.is_finite() || tick <= 0.0) {
+        bail!("mirror tick_size must be finite and positive");
+    }
+
+    let reference_ticks = tick_size
+        .map(|tick| price_ticks(reference_price, tick, "mirror reference"))
+        .transpose()?;
+    let mirror = |value: f64, label: &str| -> Result<f64> {
+        let reflected = match (tick_size, reference_ticks) {
+            (Some(tick), Some(reference_ticks)) => {
+                let value_ticks = price_ticks(value, tick, label)?;
+                let reflected_ticks = reference_ticks
+                    .checked_mul(2)
+                    .and_then(|twice_reference| twice_reference.checked_sub(value_ticks))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("mirrored {label} exceeds the supported tick-count range")
+                    })?;
+                reflected_ticks as f64 * tick
+            }
+            _ => 2.0 * reference_price - value,
+        };
+        if !reflected.is_finite() {
+            bail!("mirrored {label} is not finite");
+        }
+        Ok(reflected)
+    };
+
+    let output = SupervisedBars {
+        open: bars
+            .open
+            .iter()
+            .map(|value| mirror(*value, "open"))
+            .collect::<Result<Vec<_>>>()?,
+        high: bars
+            .low
+            .iter()
+            .map(|value| mirror(*value, "low"))
+            .collect::<Result<Vec<_>>>()?,
+        low: bars
+            .high
+            .iter()
+            .map(|value| mirror(*value, "high"))
+            .collect::<Result<Vec<_>>>()?,
+        close: bars
+            .close
+            .iter()
+            .map(|value| mirror(*value, "close"))
+            .collect::<Result<Vec<_>>>()?,
+        volume: bars.volume.clone(),
+        timestamp_ns: bars.timestamp_ns.clone(),
+    };
+    output.validate()?;
+    if let Some(tick) = tick_size {
+        for (label, values) in [
+            ("open", output.open.as_slice()),
+            ("high", output.high.as_slice()),
+            ("low", output.low.as_slice()),
+            ("close", output.close.as_slice()),
+        ] {
+            for value in values {
+                let _ = price_ticks(*value, tick, label)?;
+            }
+        }
+    }
+    Ok(output)
+}
+
+fn price_ticks(price: f64, tick_size: f64, label: &str) -> Result<i128> {
+    let ticks = price / tick_size;
+    // Above 2^53, f64 cannot distinguish every adjacent integer tick count.
+    // Restrict the accepted domain instead of silently rounding distinct
+    // prices to the same synthetic tick.
+    if !ticks.is_finite() || ticks.abs() > 9_007_199_254_740_991.0 {
+        bail!("{label} is outside the supported tick-count range");
+    }
+    let rounded = ticks.round();
+    // A fixed small tolerance handles ordinary division noise without
+    // accepting an off-grid price merely because the price is large.
+    let tolerance = 1e-6;
+    if (ticks - rounded).abs() > tolerance {
+        bail!("{label} {price} is not aligned to tick size {tick_size}");
+    }
+    Ok(rounded as i128)
+}
+
 /// One row in the supervised dataset.  `features` is the only vector a
 /// trainer should consume.  The action values, chosen label, and future price
 /// columns are deliberately separate audit/target data.
@@ -984,6 +1201,8 @@ pub fn prepare_events(
         .map(|timestamp| session_id(*timestamp, timezone, config))
         .collect::<Result<Vec<_>>>()?;
     let indicator_series = build_indicator_series_map(bars, config);
+    let atr_regime_series =
+        build_atr_regime_feature_series(bars, config, &session_ids, &indicator_series);
     let mut series = indicator_series
         .values()
         .cloned()
@@ -1068,6 +1287,7 @@ pub fn prepare_events(
             &trigger_spreads,
             &context_spreads,
             &series,
+            &atr_regime_series,
             &previous_trigger_crosses,
             &previous_context_crosses,
         )?;
@@ -1143,6 +1363,8 @@ pub fn prepare_bar_features(
         .map(|timestamp| session_id(*timestamp, timezone, config))
         .collect::<Result<Vec<_>>>()?;
     let indicator_series = build_indicator_series_map(bars, config);
+    let atr_regime_series =
+        build_atr_regime_feature_series(bars, config, &session_ids, &indicator_series);
     let mut series = indicator_series
         .values()
         .cloned()
@@ -1235,6 +1457,7 @@ pub fn prepare_bar_features(
                 &trigger_spreads,
                 &context_spreads,
                 &series,
+                &atr_regime_series,
                 &previous_trigger_crosses,
                 &previous_context_crosses,
             )?
@@ -1310,6 +1533,7 @@ fn causal_feature_values(
     trigger_spreads: &[f64],
     context_spreads: &[f64],
     series: &[IndicatorSeries],
+    atr_regime_series: &BTreeMap<String, Vec<f64>>,
     previous_trigger_crosses: &BTreeMap<String, Vec<PreviousCross>>,
     previous_context_crosses: &BTreeMap<String, Vec<PreviousCross>>,
 ) -> Result<Option<BTreeMap<String, f64>>> {
@@ -1581,6 +1805,11 @@ fn causal_feature_values(
             atr[i] / slow_atr[i],
         );
     }
+    for (name, values) in atr_regime_series {
+        if let Some(value) = values.get(i).copied().filter(|value| value.is_finite()) {
+            features.insert(name.clone(), value);
+        }
+    }
     if config.derived_features.include_direction_interactions {
         let direction = raw_direction as f64;
         for (interaction, source) in [
@@ -1619,12 +1848,60 @@ fn causal_feature_values(
             features.insert(interaction.to_string(), direction * value);
         }
     }
+    if config.crossover_relative_directional_features && raw_direction != 0 {
+        let direction = raw_direction as f64;
+        for (name, value) in &mut features {
+            if is_crossover_relative_directional_feature(name) {
+                *value *= direction;
+            }
+        }
+    }
     if features.len() != config.feature_names().len()
         || features.values().any(|value| !value.is_finite())
     {
         return Ok(None);
     }
     Ok(Some(features))
+}
+
+fn is_crossover_relative_directional_feature(name: &str) -> bool {
+    if matches!(
+        name,
+        "trigger_spread_atr"
+            | "context_spread_atr"
+            | "trigger_fast_slope_atr"
+            | "trigger_slow_slope_atr"
+            | "context_fast_slope_atr"
+            | "context_slow_slope_atr"
+            | "price_distance_trigger_slow_atr"
+            | "context_cross_direction"
+            | "context_last_cross_direction"
+            | "displacement_since_last_cross_atr"
+            | "context_displacement_since_last_cross_atr"
+    ) {
+        return true;
+    }
+    if name == "raw_direction" || name.starts_with("direction_x_") {
+        return false;
+    }
+    if name.starts_with("di_spread_")
+        || name.starts_with("cmf_")
+        || name.starts_with("macd_")
+        || name.starts_with("momentum_")
+        || name.starts_with("price_change_")
+        || name.starts_with("cvd")
+        || name.starts_with("signed_volume")
+        || name.starts_with("orderflow")
+    {
+        return true;
+    }
+    let sign_sensitive_delta = ["ema_", "sma_", "hma_", "kama_", "alma_", "rsi_", "stoch_"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+        && name.contains("_delta_");
+    sign_sensitive_delta
+        || (name.starts_with("rsi_") && name.ends_with("_centered"))
+        || (name.starts_with("stoch_") && name.ends_with("_centered"))
 }
 
 fn finite_sign(value: f64) -> i8 {
@@ -2031,6 +2308,14 @@ fn build_indicator_series_map(
     for spec in &config.features {
         unique.insert(spec.base_name(), (spec.indicator, spec.period));
     }
+    if let Some(regime) = &config.derived_features.atr_regime {
+        for period in regime.fast_periods.iter().chain(&regime.slow_periods) {
+            unique.insert(
+                indicator_key(IndicatorKind::Atr, *period),
+                (IndicatorKind::Atr, *period),
+            );
+        }
+    }
     unique
         .into_iter()
         .map(|(name, (kind, period))| {
@@ -2047,6 +2332,141 @@ fn build_indicator_series_map(
             )
         })
         .collect()
+}
+
+/// Build an opt-in ATR expansion/compression registry once per source
+/// segment. Every value at index `i` uses ATR observations at or before `i`;
+/// percentile windows include the current observation and never inspect the
+/// future.
+fn build_atr_regime_feature_series(
+    bars: &SupervisedBars,
+    config: &SupervisedConfig,
+    session_ids: &[Option<String>],
+    indicators: &BTreeMap<String, Vec<f64>>,
+) -> BTreeMap<String, Vec<f64>> {
+    let Some(regime) = &config.derived_features.atr_regime else {
+        return BTreeMap::new();
+    };
+    let len = bars.close.len();
+    let mut output = BTreeMap::new();
+    for fast_period in &regime.fast_periods {
+        let fast = &indicators[&indicator_key(IndicatorKind::Atr, *fast_period)];
+        for window in &regime.percentile_windows {
+            let mut percentile = vec![f64::NAN; len];
+            for i in 0..len {
+                if !fast[i].is_finite() {
+                    continue;
+                }
+                let start = i.saturating_add(1).saturating_sub(*window);
+                let history = fast[start..=i]
+                    .iter()
+                    .copied()
+                    .filter(|value| value.is_finite())
+                    .collect::<Vec<_>>();
+                if !history.is_empty() {
+                    let at_or_below = history.iter().filter(|value| **value <= fast[i]).count();
+                    percentile[i] = at_or_below as f64 / history.len() as f64;
+                }
+            }
+            output.insert(format!("atr_{fast_period}_percentile_{window}"), percentile);
+        }
+
+        for slow_period in &regime.slow_periods {
+            let slow = &indicators[&indicator_key(IndicatorKind::Atr, *slow_period)];
+            let prefix = format!("atr_ratio_{fast_period}_{slow_period}");
+            let mut ratio = vec![f64::NAN; len];
+            for i in 0..len {
+                if fast[i].is_finite() && slow[i].is_finite() && slow[i] > f64::EPSILON {
+                    ratio[i] = fast[i] / slow[i];
+                }
+            }
+
+            let lookback = regime.slope_lookback;
+            let mut slope = vec![f64::NAN; len];
+            let mut acceleration = vec![f64::NAN; len];
+            for i in lookback..len {
+                if ratio[i].is_finite() && ratio[i - lookback].is_finite() {
+                    slope[i] = (ratio[i] - ratio[i - lookback]) / lookback as f64;
+                }
+                if slope[i].is_finite() && slope[i - 1].is_finite() {
+                    acceleration[i] = slope[i] - slope[i - 1];
+                }
+            }
+
+            let mut cross_direction = vec![f64::NAN; len];
+            let mut expansion_bars = vec![f64::NAN; len];
+            let mut compression_bars = vec![f64::NAN; len];
+            let mut bars_since_cross = vec![f64::NAN; len];
+            let mut last_cross = None::<usize>;
+            let mut expansion_run = 0usize;
+            let mut compression_run = 0usize;
+            let mut active_session = None::<&str>;
+            for i in 0..len {
+                let session = session_ids[i].as_deref();
+                if session.is_none() || session != active_session {
+                    last_cross = None;
+                    expansion_run = 0;
+                    compression_run = 0;
+                }
+                active_session = session;
+                if !ratio[i].is_finite() {
+                    continue;
+                }
+                let expanding = ratio[i] > 1.0;
+                expansion_run = if expanding { expansion_run + 1 } else { 0 };
+                compression_run = if expanding { 0 } else { compression_run + 1 };
+                let mut crossed = 0.0;
+                if i > 0 && session_ids[i - 1].as_deref() == session && ratio[i - 1].is_finite() {
+                    if expanding && ratio[i - 1] <= 1.0 {
+                        crossed = 1.0;
+                        last_cross = Some(i);
+                    } else if !expanding && ratio[i - 1] > 1.0 {
+                        crossed = -1.0;
+                        last_cross = Some(i);
+                    }
+                }
+                cross_direction[i] = crossed;
+                expansion_bars[i] = expansion_run as f64;
+                compression_bars[i] = compression_run as f64;
+                bars_since_cross[i] = last_cross.map_or(0.0, |cross| (i - cross) as f64);
+            }
+
+            let expansion_magnitude = ratio
+                .iter()
+                .map(|value| {
+                    if value.is_finite() {
+                        (value - 1.0).max(0.0)
+                    } else {
+                        f64::NAN
+                    }
+                })
+                .collect::<Vec<_>>();
+            let compression_magnitude = ratio
+                .iter()
+                .map(|value| {
+                    if value.is_finite() {
+                        (1.0 - value).max(0.0)
+                    } else {
+                        f64::NAN
+                    }
+                })
+                .collect::<Vec<_>>();
+            for (suffix, values) in [
+                ("", ratio),
+                ("_slope", slope),
+                ("_acceleration", acceleration),
+                ("_cross_direction", cross_direction),
+                ("_expansion_bars", expansion_bars),
+                ("_compression_bars", compression_bars),
+                ("_bars_since_cross", bars_since_cross),
+                ("_expansion_magnitude", expansion_magnitude),
+                ("_compression_magnitude", compression_magnitude),
+            ] {
+                output.insert(format!("{prefix}{suffix}"), values);
+            }
+        }
+    }
+    output
 }
 
 fn series_for_kind(
@@ -2078,6 +2498,28 @@ fn series_for_kind(
         IndicatorKind::Er => efficiency_ratio_series(close, period),
         IndicatorKind::Close => close.to_vec(),
     }
+}
+
+/// Recalculate a causal indicator directly from validated OHLCV bars.
+/// Training/evaluation diagnostics use this to construct volatility-scaled
+/// economic targets without adding future-derived values to model features.
+pub fn causal_indicator_values(
+    bars: &SupervisedBars,
+    kind: IndicatorKind,
+    period: usize,
+) -> Result<Vec<f64>> {
+    bars.validate()?;
+    if period == 0 {
+        bail!("indicator period must be greater than zero");
+    }
+    Ok(series_for_kind(
+        kind,
+        &bars.close,
+        &bars.high,
+        &bars.low,
+        &bars.volume,
+        period,
+    ))
 }
 
 fn true_ranges(high: &[f64], low: &[f64], close: &[f64]) -> Vec<f64> {
@@ -2383,6 +2825,319 @@ mod tests {
         result
     }
 
+    #[test]
+    fn vertical_mirror_preserves_ohlcv_time_order_and_reverses_price_changes() {
+        let source = bars(&[100.0, 100.25, 99.75, 100.5]);
+        let mirrored = vertically_mirror_bars(&source, 100.0, Some(0.25)).unwrap();
+        assert_eq!(mirrored.timestamp_ns, source.timestamp_ns);
+        assert_eq!(mirrored.volume, source.volume);
+        for index in 0..source.close.len() {
+            assert_eq!(mirrored.open[index], 200.0 - source.open[index]);
+            assert_eq!(mirrored.close[index], 200.0 - source.close[index]);
+            assert_eq!(mirrored.high[index], 200.0 - source.low[index]);
+            assert_eq!(mirrored.low[index], 200.0 - source.high[index]);
+            assert_eq!(
+                mirrored.high[index] - mirrored.low[index],
+                source.high[index] - source.low[index]
+            );
+        }
+        for index in 1..source.close.len() {
+            assert_eq!(
+                mirrored.close[index] - mirrored.close[index - 1],
+                -(source.close[index] - source.close[index - 1])
+            );
+        }
+    }
+
+    #[test]
+    fn vertical_mirror_twice_reconstructs_original_with_tick_size() {
+        let source = bars(&[100.0, 100.25, 99.75, 100.5]);
+        let once = vertically_mirror_bars(&source, 100.0, Some(0.25)).unwrap();
+        let twice = vertically_mirror_bars(&once, 100.0, Some(0.25)).unwrap();
+        assert_eq!(twice.open, source.open);
+        assert_eq!(twice.high, source.high);
+        assert_eq!(twice.low, source.low);
+        assert_eq!(twice.close, source.close);
+        assert_eq!(twice.volume, source.volume);
+        assert_eq!(twice.timestamp_ns, source.timestamp_ns);
+    }
+
+    #[test]
+    fn vertical_mirror_rejects_off_tick_prices_and_nonfinite_reference() {
+        let source = bars(&[100.0, 100.1]);
+        assert!(vertically_mirror_bars(&source, 100.0, Some(0.25)).is_err());
+        assert!(vertically_mirror_bars(&source, f64::NAN, None).is_err());
+    }
+
+    #[test]
+    fn vertical_mirror_rejects_extreme_tick_arithmetic_and_large_off_grid_values() {
+        let source = bars(&[1.0, 1.25]);
+        assert!(vertically_mirror_bars(&source, f64::MAX, Some(1.0)).is_err());
+        let large_off_grid = bars(&[5_000_000_000.25, 5_000_000_000.5]);
+        assert!(vertically_mirror_bars(&large_off_grid, 5_000_000_000.0, Some(1.0)).is_err());
+    }
+
+    #[test]
+    fn mirrored_features_and_relative_labels_obey_expected_symmetry() {
+        let closes = (0..180)
+            .map(|index| {
+                100.0
+                    + 0.018 * index as f64
+                    + 0.9 * (index as f64 * 0.31).sin()
+                    + 0.35 * (index as f64 * 0.071).cos()
+            })
+            .collect::<Vec<_>>();
+        let source = bars_at(
+            &closes,
+            DateTime::parse_from_rfc3339("2026-08-02T22:00:00Z")
+                .unwrap()
+                .timestamp_nanos_opt()
+                .unwrap(),
+        );
+        let reference = source.close[0];
+        let mirrored = vertically_mirror_bars(&source, reference, None).unwrap();
+        let original_vwap =
+            crate::features::rolling_vwap_distance(&source.close, &source.volume, 20);
+        let mirrored_vwap =
+            crate::features::rolling_vwap_distance(&mirrored.close, &mirrored.volume, 20);
+        let mut config = small_config();
+        config.round_trip_cost = 1.60;
+        config.contract_multiplier = 50.0;
+        config.features.extend([
+            FeatureSpec::new(IndicatorKind::Rsi, 3),
+            FeatureSpec::new(IndicatorKind::Stoch, 3),
+            FeatureSpec::new(IndicatorKind::Atr, 3),
+            FeatureSpec::new(IndicatorKind::Adx, 14),
+            FeatureSpec::new(IndicatorKind::Rvol, 3),
+            FeatureSpec::new(IndicatorKind::Er, 3),
+            FeatureSpec::new(IndicatorKind::DiSpread, 3),
+            FeatureSpec::new(IndicatorKind::DiSpread, 14),
+            FeatureSpec::new(IndicatorKind::DiPlus, 3),
+            FeatureSpec::new(IndicatorKind::DiMinus, 3),
+            FeatureSpec::new(IndicatorKind::Cmf, 20),
+            FeatureSpec::new(IndicatorKind::Vwap, 20),
+            FeatureSpec::new(IndicatorKind::Chop, 30),
+            FeatureSpec::new(IndicatorKind::Vhf, 30),
+        ]);
+        config.derived_features = DerivedFeatureConfig {
+            include_time_cycle: true,
+            cross_lookbacks: vec![5],
+            context_cross_lookbacks: vec![5],
+            range_lookbacks: vec![5],
+            atr_ratio_slow_period: Some(10),
+            atr_regime: Some(AtrRegimeConfig {
+                percentile_windows: vec![20, 50],
+                ..AtrRegimeConfig::default()
+            }),
+            include_direction_interactions: true,
+            regime_persistence_lookbacks: vec![5],
+        };
+
+        let original_events = prepare_events(&source, &config).unwrap();
+        let mirrored_events = prepare_events(&mirrored, &config).unwrap();
+        assert!(!original_events.is_empty());
+        assert_eq!(original_events.len(), mirrored_events.len());
+        let approx = |left: f64, right: f64| {
+            (left - right).abs() <= 1e-8 * left.abs().max(right.abs()).max(1.0)
+        };
+
+        for (original, synthetic) in original_events.iter().zip(&mirrored_events) {
+            assert_eq!(original.timestamp_ns, synthetic.timestamp_ns);
+            assert_eq!(
+                original.features.keys().collect::<Vec<_>>(),
+                synthetic.features.keys().collect::<Vec<_>>()
+            );
+            assert_eq!(synthetic.raw_direction, -original.raw_direction);
+            assert_eq!(synthetic.label_action, original.label_action);
+            assert_eq!(synthetic.label_name, original.label_name);
+            assert!(approx(
+                synthetic.action_value_normal,
+                original.action_value_normal
+            ));
+            assert!(approx(
+                synthetic.action_value_skip,
+                original.action_value_skip
+            ));
+            assert!(approx(
+                synthetic.action_value_invert,
+                original.action_value_invert
+            ));
+            assert!(approx(synthetic.oracle_value, original.oracle_value));
+            assert_eq!(
+                synthetic.oracle_position_before,
+                -original.oracle_position_before
+            );
+            assert_eq!(
+                synthetic.oracle_position_after,
+                -original.oracle_position_after
+            );
+            for (name, value) in &original.features {
+                let mirrored_value = synthetic.features[name];
+                if name == "vwap_20" {
+                    assert!(approx(*value, original_vwap[original.row_idx]));
+                } else if name.starts_with("vwap_20_delta_") {
+                    let lookback = name.rsplit('_').next().unwrap().parse::<usize>().unwrap();
+                    assert!(approx(
+                        *value,
+                        original_vwap[original.row_idx]
+                            - original_vwap[original.row_idx - lookback]
+                    ));
+                }
+                let expected = if name == "raw_direction"
+                    || name == "context_cross_direction"
+                    || name == "context_last_cross_direction"
+                    || matches!(
+                        name.as_str(),
+                        "trigger_spread_atr"
+                            | "context_spread_atr"
+                            | "trigger_fast_slope_atr"
+                            | "trigger_slow_slope_atr"
+                            | "context_fast_slope_atr"
+                            | "context_slow_slope_atr"
+                            | "price_distance_trigger_slow_atr"
+                    )
+                    || name.starts_with("di_spread_")
+                    || name == "cmf_20"
+                    || name.starts_with("rsi_3_")
+                    || name.starts_with("stoch_3_")
+                    || name.starts_with("ema_2_delta_")
+                    || name.starts_with("cmf_20_delta_")
+                    || name.contains("displacement_")
+                    || name.starts_with("direction_x_adx_")
+                    || name.starts_with("direction_x_er_")
+                    || name.starts_with("direction_x_rvol_")
+                    || name.starts_with("direction_x_chop_")
+                    || name.starts_with("direction_x_vhf_")
+                {
+                    -*value
+                } else if name == "di_plus_3" {
+                    original.features["di_minus_3"]
+                } else if name == "di_minus_3" {
+                    original.features["di_plus_3"]
+                } else if name.starts_with("di_plus_3_delta_") {
+                    original.features[name.replace("di_plus_", "di_minus_").as_str()]
+                } else if name.starts_with("di_minus_3_delta_") {
+                    original.features[name.replace("di_minus_", "di_plus_").as_str()]
+                } else if name == "position_in_range_5" {
+                    1.0 - value
+                } else if name == "ema_2" {
+                    2.0 * reference - value
+                } else if name == "vwap_20" {
+                    mirrored_vwap[original.row_idx]
+                } else if name == "direction_x_vwap_20" {
+                    -original.raw_direction as f64 * mirrored_vwap[original.row_idx]
+                } else if name.starts_with("vwap_20_delta_") {
+                    let lookback = name.rsplit('_').next().unwrap().parse::<usize>().unwrap();
+                    mirrored_vwap[original.row_idx] - mirrored_vwap[original.row_idx - lookback]
+                } else if matches!(
+                    name.as_str(),
+                    "trigger_spread_atr"
+                        | "context_spread_atr"
+                        | "trigger_fast_slope_atr"
+                        | "trigger_slow_slope_atr"
+                        | "context_fast_slope_atr"
+                        | "context_slow_slope_atr"
+                        | "price_distance_trigger_slow_atr"
+                        | "atr_3"
+                        | "adx_14"
+                        | "rvol_3"
+                        | "er_3"
+                        | "chop_30"
+                        | "vhf_30"
+                        | "tod_sin"
+                        | "tod_cos"
+                        | "range_5_atr"
+                        | "direction_x_trigger_spread_atr"
+                        | "direction_x_context_spread_atr"
+                        | "direction_x_trigger_fast_slope_atr"
+                        | "direction_x_trigger_slow_slope_atr"
+                        | "direction_x_context_fast_slope_atr"
+                        | "direction_x_context_slow_slope_atr"
+                        | "direction_x_price_distance_trigger_slow_atr"
+                        | "direction_x_cmf_20"
+                        | "direction_x_di_spread_14"
+                ) || name.starts_with("atr_3_delta_")
+                    || name.starts_with("atr_2_over_atr_")
+                    || name.starts_with("atr_ratio_")
+                    || name.starts_with("atr_5_percentile_")
+                    || name.starts_with("atr_10_percentile_")
+                    || name.starts_with("atr_14_percentile_")
+                    || name.starts_with("adx_14_delta_")
+                    || name.starts_with("rvol_3_delta_")
+                    || name.starts_with("er_3_delta_")
+                    || name.starts_with("cmf_20_delta_")
+                    || name.starts_with("chop_30_delta_")
+                    || name.starts_with("vhf_30_delta_")
+                    || name.contains("bars_since")
+                    || name.contains("crosses_last_")
+                    || name.contains("pre_persistence_")
+                    || name.contains("pre_flip_rate_")
+                    || name.contains("pre_agreement_")
+                    || name.contains("return_aligned_")
+                    || name == "has_previous_cross"
+                    || name == "context_has_previous_cross"
+                    || name.starts_with("trigger_pre_run_bars")
+                    || name.starts_with("context_pre_run_bars")
+                {
+                    *value
+                } else {
+                    panic!("feature {name} has no mirror classification")
+                };
+                assert!(
+                    approx(mirrored_value, expected),
+                    "{name}: {value} -> {mirrored_value}, expected {expected}"
+                );
+            }
+        }
+
+        let mut relative_config = config.clone();
+        relative_config.crossover_relative_directional_features = true;
+        let relative_original = prepare_events(&source, &relative_config).unwrap();
+        let relative_mirrored = prepare_events(&mirrored, &relative_config).unwrap();
+        assert_eq!(relative_original.len(), original_events.len());
+        assert_eq!(relative_mirrored.len(), mirrored_events.len());
+        for (((raw_original, raw_mirrored), relative), relative_synthetic) in original_events
+            .iter()
+            .zip(&mirrored_events)
+            .zip(&relative_original)
+            .zip(&relative_mirrored)
+        {
+            assert_eq!(relative.raw_direction, raw_original.raw_direction);
+            assert_eq!(
+                relative_synthetic.raw_direction,
+                -raw_original.raw_direction
+            );
+            for name in raw_original.features.keys() {
+                let original_value = relative.features[name];
+                let mirrored_value = relative_synthetic.features[name];
+                if name == "raw_direction" {
+                    assert_eq!(original_value, raw_original.features[name]);
+                    assert_eq!(mirrored_value, raw_mirrored.features[name]);
+                } else if is_crossover_relative_directional_feature(name) {
+                    let expected_original =
+                        raw_original.features[name] * raw_original.raw_direction as f64;
+                    let expected_mirrored =
+                        raw_mirrored.features[name] * raw_mirrored.raw_direction as f64;
+                    assert!(
+                        approx(original_value, expected_original),
+                        "{name} did not use crossover-relative normalization"
+                    );
+                    assert!(
+                        approx(mirrored_value, expected_mirrored),
+                        "mirrored {name} did not use crossover-relative normalization"
+                    );
+                    assert!(
+                        approx(original_value, mirrored_value),
+                        "{name} should be invariant in the crossover-relative frame"
+                    );
+                } else {
+                    assert!(approx(original_value, raw_original.features[name]));
+                    assert!(approx(mirrored_value, raw_mirrored.features[name]));
+                }
+            }
+        }
+    }
+
     fn small_config() -> SupervisedConfig {
         SupervisedConfig {
             trigger_fast: 2,
@@ -2576,6 +3331,7 @@ mod tests {
             context_cross_lookbacks: vec![5, 10],
             range_lookbacks: vec![3],
             atr_ratio_slow_period: None,
+            atr_regime: None,
             include_direction_interactions: false,
             regime_persistence_lookbacks: vec![3, 5],
         };
@@ -2738,6 +3494,12 @@ mod tests {
             context_cross_lookbacks: vec![],
             range_lookbacks: vec![3],
             atr_ratio_slow_period: None,
+            atr_regime: Some(AtrRegimeConfig {
+                fast_periods: vec![2],
+                slow_periods: vec![5],
+                percentile_windows: vec![5, 10],
+                slope_lookback: 2,
+            }),
             include_direction_interactions: false,
             regime_persistence_lookbacks: vec![3, 5],
         };
@@ -2775,6 +3537,7 @@ mod tests {
             context_cross_lookbacks: vec![5, 10],
             range_lookbacks: vec![3],
             atr_ratio_slow_period: None,
+            atr_regime: None,
             include_direction_interactions: false,
             regime_persistence_lookbacks: vec![3, 5],
         };
