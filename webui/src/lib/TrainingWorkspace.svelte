@@ -8,6 +8,19 @@
 	type Task = 'ga' | 'rl' | 'supervised-prepare' | 'supervised-train';
 	type Mode = 'ga' | 'rl' | 'supervised';
 	type Dataset = { id: string; path: string; name: string; kind: string; sizeBytes: number; availableFor?: string[] };
+	type DatasetPreview = {
+		path: string;
+		rowCount: number;
+		firstTimestamp: string | null;
+		lastTimestamp: string | null;
+		firstTimestampNs: string | null;
+		lastTimestampNs: string | null;
+		timestampsOrdered: boolean | null;
+		gapsOverFiveMinutes: number | null;
+		largestGapSeconds: number | null;
+		missingTimestampCount: number | null;
+	};
+	type DatasetPreviewState = { loading?: boolean; data?: DatasetPreview; error?: string };
 	type TrainingJob = {
 		id: string;
 		task: Task;
@@ -44,6 +57,18 @@
 	const pollingJobIds = new Set<string>();
 	let catalogBusy = false;
 	let idlePollTicks = 0;
+	let datasetPreviews: Record<string, DatasetPreviewState> = {};
+	const previewPending = new Set<string>();
+	let previewPaths: string[] = [];
+	let trainPreviewText = '';
+	let validationPreviewText = '';
+	let testPreviewText = '';
+	let singlePreviewText = '';
+	let trainPreviewWarning = false;
+	let validationPreviewWarning = false;
+	let testPreviewWarning = false;
+	let singlePreviewWarning = false;
+	let splitPreviewWarning = '';
 
 	let dataMode: 'splits' | 'single' = 'splits';
 	let trainDatasetPath = '';
@@ -61,6 +86,7 @@
 	let contextSlow = 240;
 	let barKind = 'minute';
 	let barValue = 1;
+	let barShapeConfirmed = false;
 	let roundTripCost = 0;
 	let labelMode = 'normal-skip-invert';
 	let timestampUnit = 'ns';
@@ -71,9 +97,15 @@
 	let rlEpochs = 1;
 	let rlWindow = 512;
 	let rlStep = 256;
+	let rlEvalWindows = 2;
 	let rlSeed = 42;
+	let rlLearnExitProfiles = false;
+	let rlSlowEmaContext = true;
+	let rlProtectionMultiplier = '';
+	let rlProtectionMargin = '';
+	let rlProtectionBalance = '10000';
 	let supervisedBackend = 'cpu-linear';
-	let supervisedEpochs = 5;
+	let supervisedEpochs = 500;
 	let learningRate = 0.001;
 	let l2 = 0.0001;
 	let supervisedSeed = 42;
@@ -96,10 +128,24 @@
 	$: logText = selectedJob ? [selectedJob.logs?.stdout?.trim(), selectedJob.logs?.stderr?.trim() ? `stderr:\n${selectedJob.logs.stderr.trim()}` : ''].filter(Boolean).join('\n') : '';
 	$: trainingDisabled = !!activeJob || actionBusy;
 	$: splitSelectionDistinct = new Set([trainDatasetPath, validationDatasetPath, testDatasetPath].filter(Boolean)).size === 3;
+	$: previewPaths = mode === 'ga' || mode === 'rl'
+		? dataMode === 'single' ? [singleDatasetPath] : [trainDatasetPath, validationDatasetPath, testDatasetPath]
+		: task === 'supervised-prepare' ? [prepareDatasetPath] : [];
+	$: if (active) for (const path of previewPaths) void loadDatasetPreview(path);
+	$: trainPreviewText = formatDatasetPreview(trainDatasetPath, datasetPreviews[trainDatasetPath]);
+	$: validationPreviewText = formatDatasetPreview(validationDatasetPath, datasetPreviews[validationDatasetPath]);
+	$: testPreviewText = formatDatasetPreview(testDatasetPath, datasetPreviews[testDatasetPath]);
+	$: singlePreviewText = formatDatasetPreview(singleDatasetPath, datasetPreviews[singleDatasetPath]);
+	$: trainPreviewWarning = hasDatasetPreviewWarning(datasetPreviews[trainDatasetPath]);
+	$: validationPreviewWarning = hasDatasetPreviewWarning(datasetPreviews[validationDatasetPath]);
+	$: testPreviewWarning = hasDatasetPreviewWarning(datasetPreviews[testDatasetPath]);
+	$: singlePreviewWarning = hasDatasetPreviewWarning(datasetPreviews[singleDatasetPath]);
+	$: splitPreviewWarning = getSplitPreviewWarning(trainDatasetPath, validationDatasetPath, testDatasetPath, datasetPreviews);
 	$: runtimeName = mode === 'supervised' ? task === 'supervised-prepare' ? 'Rust preparer' : supervisedBackend : 'Candle';
-	$: readyToStart = mode === 'supervised'
-		? task === 'supervised-prepare' ? !!prepareDatasetPath : !!supervisedDatasetPath
-		: dataMode === 'single' ? !!singleDatasetPath : splitSelectionDistinct;
+	$: readyToStart = (mode === 'supervised'
+		? task === 'supervised-prepare' ? !!prepareDatasetPath && barShapeConfirmed : !!supervisedDatasetPath
+		: dataMode === 'single' ? !!singleDatasetPath : splitSelectionDistinct)
+		&& (mode !== 'rl' || !rlLearnExitProfiles || (Number(rlProtectionMultiplier) > 0 && Number(rlProtectionMargin) > 0 && Number(rlProtectionBalance) > 0));
 
 	function supportsBackend(taskName: Task, backend: string) {
 		if (taskName === 'supervised-prepare') return true;
@@ -117,6 +163,118 @@
 		if (!Number.isFinite(value) || value < 0) return 'size unknown';
 		if (value < 1_000_000) return `${Math.max(1, Math.round(value / 1000))} KB`;
 		return `${(value / 1_000_000).toFixed(1)} MB`;
+	}
+
+	function formatPreviewTimestamp(value: string | null | undefined) {
+		if (!value) return 'range unavailable';
+		return value.replace('T', ' ');
+	}
+
+	function formatGapDuration(value: number | null) {
+		if (value === null || !Number.isFinite(value)) return 'unavailable';
+		if (value < 60) return `${Math.round(value)}s`;
+		if (value < 3600) return `${Math.round(value / 60)}m`;
+		const hours = Math.floor(value / 3600);
+		const minutes = Math.round((value - hours * 3600) / 60);
+		return minutes ? `${hours}h ${minutes}m` : `${hours}h`;
+	}
+
+	function formatDatasetPreview(path: string, state?: DatasetPreviewState) {
+		if (!path) return '';
+		if (!path.toLowerCase().endsWith('.parquet')) return 'Date preview is available for Parquet files.';
+		if (state?.loading) return 'Reading row count and date range…';
+		if (state?.error) return state.error;
+		const preview = state?.data;
+		if (!preview) return 'Reading row count and date range…';
+		const range = preview.firstTimestamp && preview.lastTimestamp
+			? `${formatPreviewTimestamp(preview.firstTimestamp)} – ${formatPreviewTimestamp(preview.lastTimestamp)}`
+			: 'timestamp range unavailable';
+		const order = preview.timestampsOrdered === false ? ' · timestamps out of order' : '';
+		const gaps = preview.gapsOverFiveMinutes === null || preview.largestGapSeconds === null
+			? ' · time-gap summary unavailable'
+			: ` · ${preview.gapsOverFiveMinutes.toLocaleString()} gaps >5m; largest ${formatGapDuration(preview.largestGapSeconds)}`;
+		const missing = preview.missingTimestampCount === null
+			? (!preview.firstTimestampNs ? ' · timestamp quality unavailable' : '')
+			: preview.missingTimestampCount > 0 ? ` · ${preview.missingTimestampCount.toLocaleString()} rows missing timestamps` : '';
+		return `${preview.rowCount.toLocaleString()} rows · ${range}${order}${gaps}${missing}`;
+	}
+
+	function hasDatasetPreviewWarning(state?: DatasetPreviewState) {
+		const preview = state?.data;
+		return !!state?.error || (!!preview && (
+			preview.missingTimestampCount === null
+			|| preview.missingTimestampCount > 0
+			|| preview.timestampsOrdered !== true
+			|| !preview.firstTimestampNs
+			|| !preview.lastTimestampNs
+		));
+	}
+
+	function parseTimestampNs(value: string | null | undefined): bigint | null {
+		if (!value || !/^-?\d+$/.test(value)) return null;
+		try {
+			return BigInt(value);
+		} catch {
+			return null;
+		}
+	}
+
+	async function loadDatasetPreview(path: string) {
+		if (!path || !path.toLowerCase().endsWith('.parquet') || datasetPreviews[path] || previewPending.has(path)) return;
+		previewPending.add(path);
+		datasetPreviews = { ...datasetPreviews, [path]: { loading: true } };
+		try {
+			const response = await fetch(`/api/training/dataset-preview?path=${encodeURIComponent(path)}`, { cache: 'no-store' });
+			const body = await response.json();
+			if (!response.ok) throw new Error(parseError(body, `Dataset preview failed (${response.status}).`));
+			datasetPreviews = { ...datasetPreviews, [path]: { data: body as DatasetPreview } };
+		} catch (error) {
+			datasetPreviews = {
+				...datasetPreviews,
+				[path]: { error: error instanceof Error ? error.message : 'Dataset preview unavailable.' }
+			};
+		} finally {
+			previewPending.delete(path);
+		}
+	}
+
+	function getSplitPreviewWarning(
+		trainPath: string,
+		validationPath: string,
+		testPath: string,
+		previews: Record<string, DatasetPreviewState>
+	) {
+		if (!trainPath || !validationPath || !testPath) return '';
+		const states = [trainPath, validationPath, testPath].map((path) => previews[path]);
+		if (states.some((state) => state?.error)) {
+			return 'Split comparison unavailable: at least one selected file could not be previewed.';
+		}
+		if (states.some((state) => !state?.data && !state?.loading)) {
+			return 'Split comparison unavailable: at least one selected dataset has no Parquet preview.';
+		}
+		if (states.some((state) => state?.loading || !state?.data)) return '';
+		const train = previews[trainPath]?.data;
+		const validation = previews[validationPath]?.data;
+		const test = previews[testPath]?.data;
+		if (!train || !validation || !test) return 'Split comparison unavailable: a selected preview is missing.';
+		if ([train, validation, test].some((preview) => preview.timestampsOrdered === false)) {
+			return 'Split comparison unavailable: at least one selected file has timestamps out of order.';
+		}
+		if ([train, validation, test].some((preview) => preview.timestampsOrdered !== true)
+			|| !train.firstTimestampNs || !train.lastTimestampNs || !validation.firstTimestampNs || !validation.lastTimestampNs || !test.firstTimestampNs || !test.lastTimestampNs) {
+			return 'Split comparison unavailable: one or more files has no readable timestamp range.';
+		}
+		const rangeNs = [train.firstTimestampNs, train.lastTimestampNs, validation.firstTimestampNs, validation.lastTimestampNs, test.firstTimestampNs, test.lastTimestampNs].map(parseTimestampNs);
+		if (rangeNs.some((value) => value === null)) {
+			return 'Split comparison unavailable: one or more files has an invalid timestamp range.';
+		}
+		const checkedRangeNs = rangeNs as bigint[];
+		if (checkedRangeNs[1] >= checkedRangeNs[2] || checkedRangeNs[3] >= checkedRangeNs[4]) {
+			return 'Selected date ranges overlap or are out of order.';
+		}
+		const missingRows = [train, validation, test].reduce((sum, preview) => sum + (preview.missingTimestampCount ?? 0), 0);
+		if (missingRows > 0) return `Split comparison uses timestamped rows only; ${missingRows.toLocaleString()} rows have no timestamp.`;
+		return '';
 	}
 
 	function taskLabel(value: Task | string) {
@@ -210,7 +368,10 @@
 				Object.assign(params, { windowed: true });
 			}
 			if (mode === 'ga') Object.assign(params, { generations: Number(gaGenerations), popSize: Number(gaPopulation), seed: Number(gaSeed) });
-			else Object.assign(params, { algorithm: rlAlgorithm, epochs: Number(rlEpochs), window: Number(rlWindow), step: Number(rlStep), seed: Number(rlSeed) });
+			else {
+				Object.assign(params, { algorithm: rlAlgorithm, epochs: Number(rlEpochs), window: Number(rlWindow), step: Number(rlStep), evalWindows: Number(rlEvalWindows), seed: Number(rlSeed), learnExitProfiles: rlLearnExitProfiles });
+				if (rlLearnExitProfiles) Object.assign(params, { protectionContractMultiplier: Number(rlProtectionMultiplier), protectionMarginPerContract: Number(rlProtectionMargin), initialBalance: Number(rlProtectionBalance), slowEmaContext: rlSlowEmaContext });
+			}
 			return dataMode === 'single'
 				? { task: mode, datasetPath: singleDatasetPath, params }
 				: { task: mode, trainDatasetPath, validationDatasetPath, testDatasetPath, params };
@@ -229,6 +390,7 @@
 					contextSlow: Number(contextSlow),
 					barKind,
 					barValue: Number(barValue),
+					barShapeConfirmed,
 					roundTripCost: Number(roundTripCost),
 					labelMode,
 					timestampUnit
@@ -257,7 +419,10 @@
 	async function startTraining() {
 		actionError = '';
 		if (!readyToStart) {
-			actionError = mode === 'supervised' ? 'Choose a dataset first.' : dataMode === 'splits' ? 'Choose train, validation, and test datasets.' : 'Choose a dataset first.';
+			actionError = mode === 'supervised' && task === 'supervised-prepare'
+				? prepareDatasetPath ? 'Confirm that the selected file already contains the configured bars; preparation does not resample.' : 'Choose a raw bar dataset first.'
+				: mode === 'rl' && rlLearnExitProfiles && (!(Number(rlProtectionMultiplier) > 0) || !(Number(rlProtectionMargin) > 0) || !(Number(rlProtectionBalance) > 0)) ? 'Enter the contract multiplier, per-contract margin, and starting balance before training protected actions.'
+				: mode === 'supervised' ? 'Choose a dataset first.' : dataMode === 'splits' ? 'Choose train, validation, and test datasets.' : 'Choose a dataset first.';
 			return;
 		}
 		if (mode === 'supervised' && task === 'supervised-train' && !supportsBackend(task, supervisedBackend)) {
@@ -399,17 +564,19 @@
 					</div>
 					{#if dataMode === 'splits'}
 						<div class="dataset-grid three">
-							<label><span>Train</span><select bind:value={trainDatasetPath} aria-label="Training dataset"><option value="">Choose train data</option>{#each barDatasets as dataset (dataset.id)}<option value={dataset.path}>{dataset.name} · {formatBytes(dataset.sizeBytes)}</option>{/each}</select></label>
-							<label><span>Validation</span><select bind:value={validationDatasetPath} aria-label="Validation dataset"><option value="">Choose validation data</option>{#each barDatasets as dataset (dataset.id)}<option value={dataset.path}>{dataset.name} · {formatBytes(dataset.sizeBytes)}</option>{/each}</select></label>
-							<label><span>Test</span><select bind:value={testDatasetPath} aria-label="Test dataset"><option value="">Choose test data</option>{#each barDatasets as dataset (dataset.id)}<option value={dataset.path}>{dataset.name} · {formatBytes(dataset.sizeBytes)}</option>{/each}</select></label>
+			<label><span>Train</span><select bind:value={trainDatasetPath} aria-label="Training dataset"><option value="">Choose train data</option>{#each barDatasets as dataset (dataset.id)}<option value={dataset.path}>{dataset.name} · {formatBytes(dataset.sizeBytes)}</option>{/each}</select>{#if trainDatasetPath}<small class="dataset-preview" class:warning={trainPreviewWarning} aria-live="polite">{trainPreviewText}</small>{/if}</label>
+			<label><span>Validation</span><select bind:value={validationDatasetPath} aria-label="Validation dataset"><option value="">Choose validation data</option>{#each barDatasets as dataset (dataset.id)}<option value={dataset.path}>{dataset.name} · {formatBytes(dataset.sizeBytes)}</option>{/each}</select>{#if validationDatasetPath}<small class="dataset-preview" class:warning={validationPreviewWarning} aria-live="polite">{validationPreviewText}</small>{/if}</label>
+			<label><span>Test</span><select bind:value={testDatasetPath} aria-label="Test dataset"><option value="">Choose test data</option>{#each barDatasets as dataset (dataset.id)}<option value={dataset.path}>{dataset.name} · {formatBytes(dataset.sizeBytes)}</option>{/each}</select>{#if testDatasetPath}<small class="dataset-preview" class:warning={testPreviewWarning} aria-live="polite">{testPreviewText}</small>{/if}</label>
 						</div>
+						{#if splitPreviewWarning}<small class="split-preview-warning" role="alert">{splitPreviewWarning}</small>{/if}
 					{:else}
-						<label class="field"><span>Dataset</span><select bind:value={singleDatasetPath} aria-label="Single-file training dataset"><option value="">Choose data</option>{#each barDatasets as dataset (dataset.id)}<option value={dataset.path}>{dataset.name} · {formatBytes(dataset.sizeBytes)}</option>{/each}</select></label>
+		<label class="field"><span>Dataset</span><select bind:value={singleDatasetPath} aria-label="Single-file training dataset"><option value="">Choose data</option>{#each barDatasets as dataset (dataset.id)}<option value={dataset.path}>{dataset.name} · {formatBytes(dataset.sizeBytes)}</option>{/each}</select>{#if singleDatasetPath}<small class="dataset-preview" class:warning={singlePreviewWarning} aria-live="polite">{singlePreviewText}</small>{/if}</label>
 						<p class="notice">This uses one file for training and evaluation. Use it for a smoke run; it is not a holdout test.</p>
 					{/if}
 				{:else if task === 'supervised-prepare'}
-					<label class="field"><span>Raw bar dataset</span><select bind:value={prepareDatasetPath} aria-label="Raw bars for supervised preparation"><option value="">Choose OHLC bars</option>{#each barDatasets as dataset (dataset.id)}<option value={dataset.path}>{dataset.name} · {formatBytes(dataset.sizeBytes)}</option>{/each}</select></label>
+					<label class="field"><span>Raw bar dataset</span><select bind:value={prepareDatasetPath} onchange={() => (barShapeConfirmed = false)} aria-label="Raw bars for supervised preparation"><option value="">Choose OHLC bars</option>{#each barDatasets as dataset (dataset.id)}<option value={dataset.path}>{dataset.name} · {formatBytes(dataset.sizeBytes)}</option>{/each}</select></label>
 					<div class="split-fields"><label><span>Instrument</span><input bind:value={instrument} maxlength="24" /></label><label><span>Contract</span><input bind:value={contract} maxlength="24" /></label></div>
+					<label class="bar-shape-confirm"><input type="checkbox" bind:checked={barShapeConfirmed} aria-label="Confirm the selected dataset already contains the configured bar type and size" /><span>I confirm this file already contains {barKind} bars at {barValue}. Preparation does not convert or resample bars.</span></label>
 				{:else}
 					<label class="field"><span>Prepared event dataset</span><select bind:value={supervisedDatasetPath} aria-label="Prepared supervised dataset"><option value="">Choose prepared data</option>{#each preparedDatasets as dataset (dataset.id)}<option value={dataset.path}>{dataset.name} · {formatBytes(dataset.sizeBytes)}</option>{/each}</select></label>
 					{#if preparedDatasetPath}<small class="selected-path">{datasetLabel(preparedDatasetPath)}</small>{/if}
@@ -425,13 +592,21 @@
 				{:else if mode === 'rl'}
 					<div class="fields two"><label><span>Algorithm</span><select bind:value={rlAlgorithm}><option value="ppo">PPO</option><option value="grpo">GRPO</option></select></label><label><span>Epochs</span><input type="number" min="1" max="10000" bind:value={rlEpochs} /></label></div>
 					<div class="fields two"><label><span>Window bars</span><input type="number" min="32" max="1000000" bind:value={rlWindow} /></label><label><span>Step bars</span><input type="number" min="1" max="1000000" bind:value={rlStep} /></label></div>
+					<div class="fields"><label><span>Eval windows</span><input type="number" min="0" max="10000" bind:value={rlEvalWindows} /><small class="subtle">Default 2 evaluates the first two windows. 0 evaluates all validation and test windows.</small></label></div>
+					<label class="profile-toggle"><input type="checkbox" bind:checked={rlLearnExitProfiles} /><span><b>Learn per-entry exit profile</b><small>Direct long/short/hold/flat actions; one-contract cap.</small></span></label>
+					{#if rlLearnExitProfiles}
+						<label class="profile-toggle"><input type="checkbox" bind:checked={rlSlowEmaContext} /><span><b>Use EMA 560/612 trend context</b><small>5 ATR-normalized distance, spread, and 5-bar slope features; 617-bar warmup.</small></span></label>
+						<div class="fields two"><label><span>Contract multiplier</span><input type="number" min="0.000001" step="any" bind:value={rlProtectionMultiplier} /></label><label><span>Margin per contract</span><input type="number" min="0.01" step="any" bind:value={rlProtectionMargin} /></label></div>
+						<div class="fields"><label><span>Starting balance</span><input type="number" min="0.01" step="any" bind:value={rlProtectionBalance} /></label></div>
+						<p class="subtle profile-note">Required for dollar-denominated P&amp;L and the one-contract margin check. The policy chooses none, a 1 ATR stop / 1.5 ATR target, or a 1 ATR trailing stop when it enters or reverses. Stops start next bar, use stop-first OHLC fills, and fill gaps at the bar open. This protected checkpoint is not yet supported by the policy inspector or backtest consumer.</p>
+					{/if}
 					<details class="advanced"><summary>Advanced <ChevronDown size={14} /></summary><label><span>Random seed</span><input type="number" min="0" bind:value={rlSeed} /></label></details>
 				{:else if task === 'supervised-prepare'}
 					<div class="fields two"><label><span>Trigger EMA fast</span><input type="number" min="1" bind:value={triggerFast} /></label><label><span>Trigger EMA slow</span><input type="number" min="2" bind:value={triggerSlow} /></label></div>
 					<div class="fields two"><label><span>Context EMA fast</span><input type="number" min="1" bind:value={contextFast} /></label><label><span>Context EMA slow</span><input type="number" min="2" bind:value={contextSlow} /></label></div>
-					<details class="advanced"><summary>Bar, label, and timestamp options <ChevronDown size={14} /></summary><div class="fields two"><label><span>Bar type</span><select bind:value={barKind}><option value="minute">Minute</option><option value="second">Second</option><option value="tick">Tick</option><option value="volume">Volume</option><option value="range">Range</option></select></label><label><span>Bar value</span><input type="number" min="0.000001" step="any" bind:value={barValue} /></label></div><div class="fields two"><label><span>Round-trip cost</span><input type="number" min="0" step="any" bind:value={roundTripCost} /></label><label><span>Label mode</span><select bind:value={labelMode}><option value="normal-skip-invert">Normal, skip, invert</option><option value="normal-invert">Normal, invert</option></select></label></div><div class="fields two"><label><span>Numeric timestamp unit</span><select bind:value={timestampUnit}><option value="ns">Nanoseconds</option><option value="us">Microseconds</option><option value="ms">Milliseconds</option><option value="s">Seconds</option></select></label><small class="subtle">Used for numeric timestamp columns. Text and datetime columns ignore this setting.</small></div></details>
+					<details class="advanced"><summary>Bar, label, and timestamp options <ChevronDown size={14} /></summary><div class="fields two"><label><span>Bar type</span><select bind:value={barKind} onchange={() => (barShapeConfirmed = false)}><option value="minute">Minute</option><option value="second">Second</option><option value="tick">Tick</option><option value="volume">Volume</option><option value="range">Range</option></select></label><label><span>Bar value</span><input type="number" min="0.000001" step="any" bind:value={barValue} oninput={() => (barShapeConfirmed = false)} /></label></div><div class="fields two"><label><span>Round-trip cost</span><input type="number" min="0" step="any" bind:value={roundTripCost} /></label><label><span>Label mode</span><select bind:value={labelMode}><option value="normal-skip-invert">Normal, skip, invert</option><option value="normal-invert">Normal, invert</option></select></label></div><div class="fields two"><label><span>Numeric timestamp unit</span><select bind:value={timestampUnit}><option value="ns">Nanoseconds</option><option value="us">Microseconds</option><option value="ms">Milliseconds</option><option value="s">Seconds</option></select></label><small class="subtle">Used for numeric timestamp columns. Text and datetime columns ignore this setting.</small></div></details>
 				{:else}
-					<div class="fields two"><label><span>Backend</span><select bind:value={supervisedBackend}><option value="cpu-linear">CPU linear</option><option value="candle">Candle</option></select></label><label><span>Epochs</span><input type="number" min="1" max="100000" bind:value={supervisedEpochs} /></label></div>
+					<div class="fields two"><label><span>Backend</span><select bind:value={supervisedBackend}><option value="cpu-linear">CPU linear</option><option value="candle">Candle</option></select></label><label><span>Epochs</span><input type="number" min="1" max="100000" bind:value={supervisedEpochs} /><small class="subtle">500 is the research default; use 5 for a smoke check.</small></label></div>
 					<div class="fields two"><label><span>Learning rate</span><input type="number" min="0.00000001" max="1" step="any" bind:value={learningRate} /></label><label><span>L2 penalty</span><input type="number" min="0" max="1" step="any" bind:value={l2} /></label></div>
 					<details class="advanced"><summary>Split and checkpoint settings <ChevronDown size={14} /></summary><div class="fields two"><label><span>Train fraction</span><input type="number" min="0.05" max="0.9" step="0.05" bind:value={trainFraction} /></label><label><span>Validation fraction</span><input type="number" min="0.05" max="0.9" step="0.05" bind:value={validationFraction} /></label></div><div class="fields two"><label><span>Random seed</span><input type="number" min="0" bind:value={supervisedSeed} /></label><label><span>Checkpoint every</span><input type="number" min="0" bind:value={checkpointEvery} /></label></div></details>
 				{/if}
@@ -506,7 +681,14 @@
 	.choice-row button.chosen{border-color:#e5e1d8;background:#fffefa;color:#4a4e43;box-shadow:0 1px 3px #34362c0c}
 	.dataset-grid{display:grid;gap:7px}.dataset-grid.three{grid-template-columns:repeat(3,minmax(0,1fr))}
 	.field,.dataset-grid label,.fields label,.split-fields label,.advanced label{min-width:0;display:grid;gap:4px;color:#7b776b;font-size:9px;font-weight:600}
+	.dataset-preview{min-height:10px;color:#8b8577;font-size:8px;font-weight:500;line-height:1.35;overflow-wrap:anywhere}.dataset-preview.warning{color:#9b7541}.split-preview-warning{display:block;margin-top:7px;color:#a24f42;font-size:9px;line-height:1.4}
 	.field select,.dataset-grid select,.fields input,.fields select,.split-fields input,.advanced input,.advanced select{width:100%;min-width:0;height:31px;padding:0 8px;border:1px solid #e5e1d8;border-radius:7px;background:#fffefa;color:#4f5046;font-size:10px;outline:0}
+	.bar-shape-confirm{display:flex;align-items:flex-start;gap:7px;margin-top:8px;color:#8b7546;font-size:9px;line-height:1.45;cursor:pointer}
+	.bar-shape-confirm input{flex:0 0 auto;margin:1px 0 0;accent-color:#9b8047}
+	.profile-toggle{display:flex!important;align-items:flex-start;gap:8px;margin-top:9px;padding:8px;border:1px solid #e8e4db;border-radius:8px;background:#fbfaf7;cursor:pointer}
+	.profile-toggle input{flex:0 0 auto;width:13px;height:13px;margin:1px 0 0;accent-color:#718a72}
+	.profile-toggle span{display:grid;gap:2px}.profile-toggle b{color:#55564b;font-size:9px}.profile-toggle small{color:#8b8577;font-size:8px;font-weight:500}
+	.profile-note{display:block;margin:6px 0 0;padding:7px 8px;border-radius:7px;background:#f8f3e8;color:#8b7546;line-height:1.45}
 	.field select:focus,.dataset-grid select:focus,.fields input:focus,.fields select:focus,.split-fields input:focus,.advanced input:focus,.advanced select:focus{border-color:#b39a61;box-shadow:0 0 0 3px #b39a611d}
 	.fields{display:grid;gap:7px;margin-top:7px}.fields.two,.split-fields{grid-template-columns:repeat(2,minmax(0,1fr))}.split-fields{display:grid;gap:7px;margin-top:8px}
 	.advanced{margin-top:8px;border-top:1px solid #eeece5;padding-top:7px}.advanced summary,.log-panel summary{display:flex;align-items:center;gap:6px;list-style:none;cursor:pointer;color:#807b6d;font-size:9px;font-weight:650}.advanced summary::-webkit-details-marker,.log-panel summary::-webkit-details-marker{display:none}.advanced summary :global(svg:last-child),.log-panel summary :global(svg){margin-left:auto;transition:transform .18s ease}.advanced[open] summary :global(svg:last-child),.log-panel[open] summary :global(svg){transform:rotate(180deg)}
@@ -521,7 +703,7 @@
 	.history-card{flex:0 0 auto;padding:10px 12px}.history-card>header{margin-bottom:7px}.history-card>header b,.history-card>header small{display:block}.history-card>header b{color:#56564c;font-size:10px}.history-card>header small{margin-top:2px;color:#9a9588;font-size:8px}.history-card>header button{width:27px;height:27px;display:grid;place-items:center;border:1px solid #e7e3da;border-radius:7px;background:#fffefa;color:#777366}.history-list{max-height:112px;display:flex;flex-direction:column;gap:4px;overflow:auto}.history-list>button{min-width:0;display:grid;grid-template-columns:22px minmax(0,1fr) auto;align-items:center;gap:7px;padding:5px;border:1px solid transparent;border-radius:7px;background:transparent;text-align:left}.history-list>button:hover,.history-list>button.active{border-color:#ebe7de;background:#f5f3ed}.history-list b,.history-list small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.history-list b{color:#626157;font-size:8px}.history-list small{margin-top:2px;color:#9c9689;font-size:7px}.run-icon{width:20px;height:20px;display:grid;place-items:center;border-radius:6px;background:#edf1e9;color:#70866c}.run-state{color:#999385;font-size:7px;text-transform:uppercase}.run-detail{display:grid;gap:3px;margin-top:5px;padding:6px 7px;border-radius:6px;background:#f3f1eb;color:#918a7c;font-size:8px;overflow-wrap:anywhere}.run-detail small{font-size:8px;line-height:1.4}:global(.spin){animation:spin 1.1s linear infinite}
 	@keyframes spin{to{transform:rotate(360deg)}}@keyframes pulse{50%{opacity:.4;box-shadow:0 0 0 4px #b6934a20}}
 	@media(max-width:900px){.training-body{grid-template-columns:minmax(0,1fr) minmax(270px,.9fr);gap:8px}.dataset-grid.three{grid-template-columns:1fr}.dataset-grid.three label{display:grid;grid-template-columns:82px minmax(0,1fr);align-items:center}.setup-column,.monitor-column{gap:7px}}
-	@media(max-width:640px){.training-workspace{gap:7px}.training-header h1{font-size:16px}.training-header p{max-width:245px;font-size:9px}.runtime-badge{gap:5px;padding:7px;font-size:8px}.method-tabs button{height:32px;gap:5px;font-size:9px}.training-body{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(170px,1fr);overflow:auto;padding-right:1px}.setup-column{overflow:visible}.monitor-column{min-height:170px;overflow:visible}.monitor-card{min-height:160px;flex:1}.log-panel pre{max-height:110px}.history-card{min-height:60px}.dataset-grid.three{grid-template-columns:1fr}.dataset-grid.three label{grid-template-columns:72px minmax(0,1fr)}.form-card{padding:9px 10px}.card-heading{margin-bottom:8px}.choice-row button{font-size:8px}.start-button,.secondary-button{min-height:40px}.start-row .secondary-button{padding:0 8px;font-size:9px}}
-	@media(max-width:640px) and (orientation:landscape){.training-header{min-height:36px}.training-header p{display:none}.training-header h1{margin-top:2px;font-size:14px}.method-tabs button{height:29px}.training-body{grid-template-columns:minmax(0,1.1fr) minmax(0,.9fr);grid-template-rows:minmax(0,1fr);overflow:hidden}.setup-column,.monitor-column{overflow:auto}.monitor-card{min-height:110px}.history-card{max-height:120px;overflow:auto}.form-card{padding:7px 9px}.fields{gap:5px;margin-top:5px}.field select,.dataset-grid select,.fields input,.fields select,.split-fields input,.advanced input,.advanced select{height:27px}}
+	@media(max-width:640px){.training-workspace{gap:7px}.training-header h1{font-size:16px}.training-header p{max-width:245px;font-size:9px}.runtime-badge{gap:5px;padding:7px;font-size:8px}.method-tabs button{height:32px;gap:5px;font-size:9px}.training-body{display:flex;flex-direction:column;gap:7px;overflow:auto;overscroll-behavior:contain;padding-right:1px}.setup-column,.monitor-column{flex:0 0 auto;height:max-content;min-height:max-content;overflow:visible}.monitor-card{min-height:160px;flex:1}.log-panel pre{max-height:110px}.history-card{min-height:60px}.dataset-grid.three{grid-template-columns:1fr}.dataset-grid.three label{grid-template-columns:72px minmax(0,1fr)}.form-card{padding:9px 10px}.card-heading{margin-bottom:8px}.choice-row button{font-size:8px}.start-button,.secondary-button{min-height:40px}.start-row .secondary-button{padding:0 8px;font-size:9px}}
+	@media(max-width:640px) and (orientation:landscape){.training-header{min-height:36px}.training-header p{display:none}.training-header h1{margin-top:2px;font-size:14px}.method-tabs button{height:29px}.training-body{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,.9fr);grid-template-rows:minmax(0,1fr);overflow:hidden}.setup-column,.monitor-column{height:auto;min-height:0;flex:initial;overflow:auto}.monitor-card{min-height:110px}.history-card{max-height:120px;overflow:auto}.form-card{padding:7px 9px}.fields{gap:5px;margin-top:5px}.field select,.dataset-grid select,.fields input,.fields select,.split-fields input,.advanced input,.advanced select{height:27px}}
 	@media(prefers-reduced-motion:reduce){.training-workspace *{scroll-behavior:auto!important;animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}}
 </style>
