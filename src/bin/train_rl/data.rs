@@ -5,6 +5,19 @@ use polars::prelude::{AnyValue, DataFrame, SerReader, Series, TimeUnit};
 #[allow(dead_code)]
 pub const OBSERVATION_SCHEMA_LEGACY: &str = "rl-legacy-v1";
 pub const OBSERVATION_SCHEMA_NORMALIZED: &str = "rl-normalized-v2";
+pub const OBSERVATION_SCHEMA_PROTECTED: &str = "rl-normalized-v2+active-exit-state-v1";
+pub const OBSERVATION_SCHEMA_PROTECTED_SLOW_EMA: &str =
+    "rl-normalized-v2+active-exit-state-v1+slow-ema-560-612-v1";
+// EMA612 itself is available at index 611; its 5-bar slope needs index 616,
+// so the first complete five-feature row requires 617 bars of history.
+pub const SLOW_EMA_CONTEXT_WARMUP_BARS: usize = 617;
+pub const SLOW_EMA_CONTEXT_FEATURE_NAMES: [&str; 5] = [
+    "close_minus_ema560_atr14",
+    "close_minus_ema612_atr14",
+    "ema560_minus_ema612_atr14",
+    "ema560_slope5_atr14",
+    "ema612_slope5_atr14",
+];
 
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +51,8 @@ pub struct DataSet {
     pub close: Vec<f64>,
     pub _high: Vec<f64>,
     pub _low: Vec<f64>,
+    /// ATR used to scale optional discrete per-entry RL exit profiles.
+    pub atr_14: Vec<f64>,
     signal_open: Vec<f64>,
     signal_close: Vec<f64>,
     pub volume: Option<Vec<f64>>,
@@ -92,16 +107,66 @@ pub fn load_dataset_with_schema_and_bars(
     observation_schema: ObservationSchema,
     bar_selection: BarSelection,
 ) -> Result<DataSet> {
+    load_dataset_from_parquet(
+        path,
+        globex,
+        observation_schema,
+        bar_selection,
+        false,
+        false,
+    )
+}
+
+#[cfg(feature = "backend-candle")]
+pub fn load_protected_dataset(
+    path: &std::path::Path,
+    globex: bool,
+    bar_selection: BarSelection,
+    slow_ema_context: bool,
+) -> Result<DataSet> {
+    load_dataset_from_parquet(
+        path,
+        globex,
+        ObservationSchema::NormalizedV2,
+        bar_selection,
+        true,
+        slow_ema_context,
+    )
+    .with_context(|| format!("load protected RL dataset {}", path.display()))
+}
+
+fn load_dataset_from_parquet(
+    path: &std::path::Path,
+    globex: bool,
+    observation_schema: ObservationSchema,
+    bar_selection: BarSelection,
+    require_ohlc: bool,
+    slow_ema_context: bool,
+) -> Result<DataSet> {
     let file = std::fs::File::open(path)?;
     let df = polars::prelude::ParquetReader::new(file).finish()?;
-    let open = if df.column("open").is_ok() {
-        series_to_f64(df.column("open")?.as_materialized_series())?
-    } else {
-        series_to_f64(df.column("close")?.as_materialized_series())?
+    let read_price = |name: &str| -> Result<Vec<f64>> {
+        let column = df
+            .column(name)
+            .with_context(|| format!("missing {name} source column"))?;
+        let values = series_to_f64(column.as_materialized_series())?;
+        if require_ohlc {
+            if let Some(row) = values.iter().position(|price| !price.is_finite()) {
+                anyhow::bail!(
+                    "protected RL requires finite OHLC prices; {name} is invalid at row {row}"
+                );
+            }
+        }
+        Ok(values)
     };
-    let close = series_to_f64(df.column("close")?.as_materialized_series())?;
-    let high = series_to_f64(df.column("high")?.as_materialized_series())?;
-    let low = series_to_f64(df.column("low")?.as_materialized_series())?;
+    let close = read_price("close")?;
+    let open = if require_ohlc || df.column("open").is_ok() {
+        read_price("open")?
+    } else {
+        close.clone()
+    };
+    let high = read_price("high")?;
+    let low = read_price("low")?;
     let volume: Option<Vec<f64>> = df
         .column("volume")
         .ok()
@@ -173,7 +238,7 @@ pub fn load_dataset_with_schema_and_bars(
         margin_ok: prepared_margin_ok,
     } = prepared;
 
-    let feature_cols = if bar_selection == BarSelection::default() {
+    let mut feature_cols = if bar_selection == BarSelection::default() {
         if let Some(precomputed) = precomputed_feature_cols(&df)? {
             precomputed
         } else {
@@ -239,18 +304,31 @@ pub fn load_dataset_with_schema_and_bars(
     });
     let margin_ok = prepared_margin_ok.unwrap_or_else(|| vec![true; execution_close.len()]);
 
+    let atr_14 = if require_ohlc {
+        atr_14_series(&execution_high, &execution_low, &execution_close)
+    } else {
+        Vec::new()
+    };
+    if slow_ema_context {
+        anyhow::ensure!(
+            require_ohlc,
+            "slow EMA context is only available in protected RL mode with OHLC bars"
+        );
+        feature_cols.extend(slow_ema_context_feature_cols(&signal_close, &atr_14));
+    }
+
     let obs_dim = observation_len(
         &signal_open,
         &signal_close,
         volume.as_deref(),
         &feature_cols,
     );
-
     Ok(DataSet {
         open: execution_open,
         close: execution_close,
         _high: execution_high,
         _low: execution_low,
+        atr_14,
         signal_open,
         signal_close,
         volume,
@@ -264,6 +342,52 @@ pub fn load_dataset_with_schema_and_bars(
         observation_schema,
         session_from_parquet,
     })
+}
+
+fn slow_ema_context_feature_cols(close: &[f64], atr_14: &[f64]) -> Vec<Vec<f64>> {
+    let ema_560 = midas_env::features::ema(close, 560);
+    let ema_612 = midas_env::features::ema(close, 612);
+    let len = close
+        .len()
+        .min(atr_14.len())
+        .min(ema_560.len())
+        .min(ema_612.len());
+    let mut columns = vec![vec![f64::NAN; len]; SLOW_EMA_CONTEXT_FEATURE_NAMES.len()];
+    for idx in 0..len {
+        let atr = atr_14[idx];
+        columns[0][idx] = safe_div(close[idx] - ema_560[idx], atr);
+        columns[1][idx] = safe_div(close[idx] - ema_612[idx], atr);
+        columns[2][idx] = safe_div(ema_560[idx] - ema_612[idx], atr);
+        if idx >= 5 {
+            columns[3][idx] = safe_div(ema_560[idx] - ema_560[idx - 5], atr);
+            columns[4][idx] = safe_div(ema_612[idx] - ema_612[idx - 5], atr);
+        }
+    }
+    columns
+}
+
+fn atr_14_series(high: &[f64], low: &[f64], close: &[f64]) -> Vec<f64> {
+    let len = high.len().min(low.len()).min(close.len());
+    let mut out = vec![f64::NAN; len];
+    let mut true_ranges = Vec::with_capacity(len);
+    for idx in 0..len {
+        let range = if idx == 0 {
+            high[idx] - low[idx]
+        } else {
+            let prior_close = close[idx - 1];
+            (high[idx] - low[idx])
+                .max((high[idx] - prior_close).abs())
+                .max((low[idx] - prior_close).abs())
+        };
+        true_ranges.push(range.max(0.0));
+        if idx == 13 {
+            out[idx] = true_ranges[..=idx].iter().sum::<f64>() / 14.0;
+        } else if idx > 13 {
+            let prior = out[idx - 1];
+            out[idx] = (prior * 13.0 + true_ranges[idx]) / 14.0;
+        }
+    }
+    out
 }
 
 fn extract_symbol(df: &DataFrame) -> Result<String> {

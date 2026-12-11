@@ -244,6 +244,7 @@ fn run() -> Result<()> {
         algorithm,
         &args.checkpoint_metric,
     )?;
+    check_checkpoint_action_schema(&checkpoint_path)?;
 
     let parquet_path = if let Some(path) = args.parquet.as_ref() {
         path.clone()
@@ -624,6 +625,34 @@ fn resolve_checkpoint_path(
         run_dir.join("ppo_final.safetensors")
     };
     Ok(fallback)
+}
+
+#[cfg(feature = "backend-candle")]
+fn check_checkpoint_action_schema(path: &Path) -> Result<()> {
+    if path.extension().and_then(|ext| ext.to_str()) != Some("safetensors") {
+        bail!(
+            "Candle RL checkpoints must be .safetensors files (received {})",
+            path.display()
+        );
+    }
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("read Candle RL checkpoint {}", path.display()))?;
+    let checkpoint = candle_core::safetensors::SliceSafetensors::new(&bytes)
+        .with_context(|| format!("parse Candle RL checkpoint {}", path.display()))?;
+    let head = checkpoint
+        .get("policy.out.weight")
+        .with_context(|| format!("read policy output shape from {}", path.display()))?;
+    match head.shape() {
+        [4, _] => Ok(()),
+        [candle_backend::PROTECTED_ACTION_DIM, _] => bail!(
+            "inspect_rl_policy cannot replay protected target-side RL checkpoints ({}).",
+            path.display()
+        ),
+        shape => bail!(
+            "unsupported RL policy output shape {shape:?} in {}",
+            path.display()
+        ),
+    }
 }
 
 #[cfg(feature = "backend-candle")]

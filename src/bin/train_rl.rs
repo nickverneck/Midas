@@ -40,7 +40,11 @@ mod ppo;
 #[path = "train_rl/util.rs"]
 mod util;
 
-#[cfg(feature = "torch")]
+#[cfg(any(
+    feature = "torch",
+    feature = "backend-candle",
+    feature = "backend-burn"
+))]
 use anyhow::Context;
 use std::path::{Path, PathBuf};
 
@@ -70,8 +74,17 @@ use ppo::{LossStats, RolloutConfig, RolloutMetrics};
 
 fn main() -> anyhow::Result<()> {
     let mut args = Args::parse();
+    if args.epochs == 0 {
+        anyhow::bail!("--epochs must be at least 1");
+    }
     args.outdir = resolve_outdir(args.outdir, "runs_rl", args.load_checkpoint.is_some());
     let stack = ml::resolve_training_stack(TrainerKind::Rl, &args.backend, &args.device)?;
+    if args.learn_exit_profiles && !matches!(&stack.backend, MlBackend::Candle) {
+        anyhow::bail!("--learn-exit-profiles is supported only by the Candle trainer.");
+    }
+    if args.slow_ema_context && !matches!(&stack.backend, MlBackend::Candle) {
+        anyhow::bail!("--slow-ema-context is supported only by the Candle trainer.");
+    }
     ml::print_training_stack(&stack);
     match stack.backend {
         MlBackend::Libtorch => run_libtorch(args, stack),
@@ -84,6 +97,7 @@ fn main() -> anyhow::Result<()> {
 
 #[cfg(feature = "torch")]
 fn run_libtorch(args: Args, stack: ml::ResolvedTrainingStack) -> anyhow::Result<()> {
+    let _output_lock = lock_output_directory(&args.outdir, args.learn_exit_profiles)?;
     run(args, stack)
 }
 
@@ -96,6 +110,7 @@ fn run_libtorch(_args: Args, _stack: ml::ResolvedTrainingStack) -> anyhow::Resul
 
 #[cfg(feature = "backend-candle")]
 fn run_candle(args: Args, stack: ml::ResolvedTrainingStack) -> anyhow::Result<()> {
+    let _output_lock = lock_output_directory(&args.outdir, args.learn_exit_profiles)?;
     candle::run(args, stack)
 }
 
@@ -109,6 +124,7 @@ fn run_candle(_args: Args, stack: ml::ResolvedTrainingStack) -> anyhow::Result<(
 
 #[cfg(feature = "backend-burn")]
 fn run_burn(args: Args, stack: ml::ResolvedTrainingStack) -> anyhow::Result<()> {
+    let _output_lock = lock_output_directory(&args.outdir, args.learn_exit_profiles)?;
     burn::run(args, stack)
 }
 
@@ -409,7 +425,11 @@ fn run(args: Args, mut stack: ml::ResolvedTrainingStack) -> anyhow::Result<()> {
 
         let train_summary = average_metrics(&train_metrics);
 
-        let eval_count = args.eval_windows.min(windows_val.len()).max(1);
+        let eval_count = if args.eval_windows == 0 {
+            windows_val.len()
+        } else {
+            args.eval_windows.min(windows_val.len())
+        };
         let mut eval_metrics = Vec::with_capacity(eval_count);
         for window in windows_val.iter().take(eval_count) {
             if use_grpo {
@@ -548,7 +568,11 @@ fn run(args: Args, mut stack: ml::ResolvedTrainingStack) -> anyhow::Result<()> {
         }
     }
 
-    let eval_count = args.eval_windows.min(windows_test.len()).max(1);
+    let eval_count = if args.eval_windows == 0 {
+        windows_test.len()
+    } else {
+        args.eval_windows.min(windows_test.len())
+    };
     let mut test_metrics = Vec::with_capacity(eval_count);
     for window in windows_test.iter().take(eval_count) {
         if use_grpo {
@@ -611,6 +635,72 @@ fn resolve_outdir(outdir: PathBuf, default_base: &str, is_resume: bool) -> PathB
     }
     let stamp = Local::now().format("%Y%m%d_%H%M%S").to_string();
     outdir.join(stamp)
+}
+
+#[cfg(any(
+    feature = "torch",
+    feature = "backend-candle",
+    feature = "backend-burn"
+))]
+fn lock_output_directory(
+    outdir: &Path,
+    learn_exit_profiles: bool,
+) -> anyhow::Result<std::fs::File> {
+    use std::fs::{self, File};
+
+    fs::create_dir_all(outdir)?;
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(outdir.join(".rl-training.lock"))?;
+    lock.try_lock()
+        .with_context(|| format!("lock RL output directory {}", outdir.display()))?;
+
+    let stack_path = outdir.join("training_stack.json");
+    let stack = match fs::read(&stack_path) {
+        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes).ok(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error).with_context(|| format!("read {}", stack_path.display())),
+    };
+    let has_protected_run = outdir.join("protection_profiles.json").try_exists()?
+        || stack.as_ref().is_some_and(|stack| {
+            ["observation_schema", "observationSchema"]
+                .iter()
+                .any(|key| {
+                    stack.get(*key).and_then(serde_json::Value::as_str)
+                        == Some(data::OBSERVATION_SCHEMA_PROTECTED)
+                })
+        });
+    if has_protected_run && !learn_exit_profiles {
+        anyhow::bail!(
+            "RL output directory {} contains a protected run. Use a different --outdir for legacy training.",
+            outdir.display()
+        );
+    }
+    if learn_exit_profiles && !has_protected_run {
+        for entry in fs::read_dir(outdir)? {
+            let filename = entry?.file_name();
+            let filename = filename.to_string_lossy();
+            if matches!(filename.as_ref(), "training_stack.json" | "rl_log.csv")
+                || [
+                    "best_validation.",
+                    "checkpoint_epoch",
+                    "ppo_final.",
+                    "grpo_final.",
+                ]
+                .iter()
+                .any(|prefix| filename.starts_with(*prefix))
+            {
+                anyhow::bail!(
+                    "RL output directory {} contains existing run artifacts. Use a different --outdir for protected training.",
+                    outdir.display()
+                );
+            }
+        }
+    }
+    Ok(lock)
 }
 
 fn is_default_outdir(outdir: &Path, default_base: &str) -> bool {

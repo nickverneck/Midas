@@ -1764,7 +1764,11 @@ fn evaluate<B: Backend>(
     greedy: bool,
     rng: &mut StdRng,
 ) -> Result<RolloutMetrics> {
-    let count = args.eval_windows.min(windows.len()).max(1);
+    let count = if args.eval_windows == 0 {
+        windows.len()
+    } else {
+        args.eval_windows.min(windows.len())
+    };
     let mut metrics = Vec::with_capacity(count);
     for window in windows.iter().take(count) {
         metrics.push(evaluate_one(

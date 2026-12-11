@@ -16,6 +16,18 @@ pub struct Args {
     pub test_parquet: PathBuf,
     #[arg(long)]
     pub full_file: bool,
+    /// Use direct target-side actions with a discrete per-entry OHLC exit profile.
+    #[arg(long)]
+    pub learn_exit_profiles: bool,
+    /// Add causal EMA 560/612 trend context to protected direct-action observations.
+    #[arg(long)]
+    pub slow_ema_context: bool,
+    /// Explicit contract multiplier required for protected direct RL runs.
+    #[arg(long)]
+    pub protection_contract_multiplier: Option<f64>,
+    /// Explicit per-contract margin required for protected direct RL runs.
+    #[arg(long)]
+    pub protection_margin_per_contract: Option<f64>,
     #[arg(long)]
     pub windowed: bool,
     #[arg(long, default_value_t = 512)]

@@ -1,10 +1,11 @@
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use candle_core::{Device, Tensor};
 use candle_nn::ops::softmax;
 use midas_env::env::{Action, EnvConfig, StepContext, TradingEnv};
 use rand::rngs::StdRng;
 
 use super::model::Mlp;
+use super::protection::{ACTION_DIM as PROTECTED_ACTION_DIM, ProtectedPortfolio};
 use super::util::{argmax_index, sample_from_probs};
 use crate::data::{DataSet, build_observation};
 use crate::metrics::{compute_sortino, max_drawdown};
@@ -27,6 +28,7 @@ pub(crate) struct RolloutMetrics {
     pub(crate) exits: f64,
     pub(crate) flips: f64,
     pub(crate) avg_hold: f64,
+    pub(crate) profile_entry_counts: [f64; 3],
 }
 
 pub(crate) struct RolloutBatch {
@@ -42,7 +44,9 @@ pub(crate) struct RolloutBatch {
     pub(crate) realized_pnl: f64,
     pub(crate) commission: f64,
     pub(crate) slippage: f64,
-    pub(crate) action_counts: [usize; 4],
+    pub(crate) action_counts: [usize; PROTECTED_ACTION_DIM],
+    pub(crate) profile_entry_counts: [usize; 3],
+    pub(crate) direct_action_mode: bool,
     pub(crate) max_prob_sum: f64,
     pub(crate) entries: usize,
     pub(crate) exits: usize,
@@ -61,7 +65,9 @@ pub(crate) struct GrpoRollout {
     pub(crate) realized_pnl: f64,
     pub(crate) commission: f64,
     pub(crate) slippage: f64,
-    pub(crate) action_counts: [usize; 4],
+    pub(crate) action_counts: [usize; PROTECTED_ACTION_DIM],
+    pub(crate) profile_entry_counts: [usize; 3],
+    pub(crate) direct_action_mode: bool,
     pub(crate) max_prob_sum: f64,
     pub(crate) entries: usize,
     pub(crate) exits: usize,
@@ -80,7 +86,10 @@ pub(crate) struct RolloutConfig {
     pub(crate) lam: f64,
     pub(crate) initial_balance: f64,
     pub(crate) ignore_session: bool,
+    pub(crate) learn_exit_profiles: bool,
 }
+
+pub(crate) const PROTECTED_MIN_WINDOW_BARS: usize = 3;
 
 pub(crate) fn rollout(
     data: &DataSet,
@@ -94,6 +103,11 @@ pub(crate) fn rollout(
     rng: &mut StdRng,
     greedy: bool,
 ) -> Result<RolloutBatch> {
+    if cfg.learn_exit_profiles {
+        return rollout_with_exit_profiles(
+            data, window, policy, value, env_cfg, cfg, train, device, rng, greedy,
+        );
+    }
     let (start, end) = window;
     let steps = end.saturating_sub(start + 1);
     let obs_dim = data.obs_dim;
@@ -114,7 +128,7 @@ pub(crate) fn rollout(
     let mut realized_pnl = 0.0f64;
     let mut commission = 0.0f64;
     let mut slippage = 0.0f64;
-    let mut action_counts = [0usize; 4];
+    let mut action_counts = [0usize; PROTECTED_ACTION_DIM];
     let mut max_prob_sum = 0.0f64;
     let mut entries = 0usize;
     let mut exits = 0usize;
@@ -223,6 +237,158 @@ pub(crate) fn rollout(
         commission,
         slippage,
         action_counts,
+        profile_entry_counts: [0; 3],
+        direct_action_mode: false,
+        max_prob_sum,
+        entries,
+        exits,
+        flips,
+        total_trade_bars,
+    })
+}
+
+fn rollout_with_exit_profiles(
+    data: &DataSet,
+    window: (usize, usize),
+    policy: &Mlp,
+    value: &Mlp,
+    env_cfg: &EnvConfig,
+    cfg: &RolloutConfig,
+    train: bool,
+    device: &Device,
+    rng: &mut StdRng,
+    greedy: bool,
+) -> Result<RolloutBatch> {
+    let (start, end) = window;
+    ensure!(
+        end.saturating_sub(start) >= PROTECTED_MIN_WINDOW_BARS,
+        "protected RL needs an initial bar, at least one decision bar and a terminal bar"
+    );
+    let steps = end - start - 2;
+    let obs_dim = data.obs_dim + 2;
+    let mut portfolio = ProtectedPortfolio::new(data.close[start], cfg.initial_balance, env_cfg);
+    let mut equity = cfg.initial_balance;
+    let mut prev_equity = cfg.initial_balance;
+    let mut obs_buf = Vec::with_capacity(steps * obs_dim);
+    let mut act_buf = Vec::with_capacity(steps);
+    let mut logp_buf = Vec::with_capacity(steps);
+    let mut val_buf = Vec::with_capacity(steps);
+    let mut rew_buf = Vec::with_capacity(steps);
+    let mut pnl_buf = Vec::with_capacity(steps + 1);
+    let mut ret_series = Vec::with_capacity(steps + 1);
+    let mut equity_curve = Vec::with_capacity(steps + 2);
+    equity_curve.push(cfg.initial_balance);
+    let mut realized_pnl = 0.0;
+    let mut commission = 0.0;
+    let mut slippage = 0.0;
+    let mut action_counts = [0usize; PROTECTED_ACTION_DIM];
+    let mut profile_entry_counts = [0usize; 3];
+    let mut max_prob_sum = 0.0;
+    let mut entries = 0;
+    let mut exits = 0;
+    let mut flips = 0;
+    let mut total_trade_bars = 0;
+
+    for t in (start + 1)..end {
+        let entry_atr = data.atr_14[t - 1];
+        let action_idx = if t == end - 1 {
+            None
+        } else {
+            let mut obs = build_observation(
+                data,
+                t,
+                portfolio.position(),
+                equity,
+                portfolio.unrealized_pnl(),
+                portfolio.realized_pnl(),
+                cfg.initial_balance,
+            );
+            obs.push(portfolio.profile_index() as f32 / 2.0);
+            obs.push(portfolio.normalized_stop_distance(entry_atr) as f32);
+            obs_buf.extend_from_slice(&obs);
+            let obs_tensor = Tensor::from_vec(obs, (1, obs_dim), device)?;
+            let logits = policy.forward(&obs_tensor, train)?;
+            let probs = softmax(&logits, 1)?.squeeze(0)?.to_vec1::<f32>()?;
+            let action = if greedy {
+                argmax_index(&probs)
+            } else {
+                sample_from_probs(&probs, rng)
+            };
+            let action_probability = probs.get(action).copied().unwrap_or(1e-8).max(1e-8);
+            val_buf.push(
+                value
+                    .forward(&obs_tensor, train)?
+                    .squeeze(0)?
+                    .squeeze(0)?
+                    .to_scalar::<f32>()?,
+            );
+            act_buf.push(action as u32);
+            logp_buf.push(action_probability.ln());
+            let max_prob = probs.iter().copied().fold(0.0f32, f32::max) as f64;
+            max_prob_sum += max_prob;
+            action_counts[action] += 1;
+            Some(action)
+        };
+
+        let step = portfolio.step(
+            action_idx,
+            t,
+            data.open[t],
+            data._high[t],
+            data._low[t],
+            data.close[t],
+            entry_atr,
+            step_context(data, cfg, t),
+            env_cfg,
+        );
+        equity = step.equity;
+        if action_idx.is_some() {
+            rew_buf.push(step.reward);
+        } else if let Some(last_reward) = rew_buf.last_mut() {
+            // Liquidation is a forced transition one bar after the final policy decision.
+            *last_reward += cfg.gamma * step.reward;
+        }
+        pnl_buf.push(step.pnl_change);
+        let denom = if prev_equity.abs() < 1e-8 {
+            1e-8
+        } else {
+            prev_equity
+        };
+        ret_series.push(step.pnl_change / denom);
+        equity_curve.push(equity);
+        prev_equity = equity;
+        realized_pnl += step.realized_pnl_change;
+        commission += step.commission_paid;
+        slippage += step.slippage_paid;
+        if let Some(profile) = step
+            .profile_entry
+            .and_then(|idx| profile_entry_counts.get_mut(idx))
+        {
+            *profile += 1;
+        }
+        entries += step.entries;
+        exits += step.exits;
+        flips += step.flips;
+        total_trade_bars += step.trade_bars;
+    }
+
+    let (adv_buf, ret_buf) = compute_gae(&rew_buf, &val_buf, cfg.gamma, cfg.lam);
+    Ok(RolloutBatch {
+        obs: Tensor::from_vec(obs_buf, (steps, obs_dim), device)?,
+        actions: Tensor::from_vec(act_buf, steps, device)?,
+        logp: Tensor::from_vec(logp_buf, steps, device)?,
+        adv: adv_buf,
+        ret: Tensor::from_vec(ret_buf, steps, device)?,
+        rewards: rew_buf,
+        pnl: pnl_buf,
+        returns: ret_series,
+        equity: equity_curve,
+        realized_pnl,
+        commission,
+        slippage,
+        action_counts,
+        profile_entry_counts,
+        direct_action_mode: true,
         max_prob_sum,
         entries,
         exits,
@@ -241,7 +407,22 @@ pub(crate) fn summarize_batch(batch: &RolloutBatch, annualization: f64) -> Rollo
     let sortino = compute_sortino(&batch.returns, annualization, 0.0, 50.0);
     let drawdown = max_drawdown(&batch.equity);
     let _ = batch.rewards.len();
-    let steps = batch.returns.len().max(1) as f64;
+    let steps = batch.action_counts.iter().sum::<usize>().max(1) as f64;
+    let (buy_count, sell_count, hold_count, flat_count) = if batch.direct_action_mode {
+        (
+            batch.action_counts[0..3].iter().sum::<usize>(),
+            batch.action_counts[3..6].iter().sum::<usize>(),
+            batch.action_counts[6],
+            batch.action_counts[7],
+        )
+    } else {
+        (
+            batch.action_counts[0],
+            batch.action_counts[1],
+            batch.action_counts[2],
+            batch.action_counts[3],
+        )
+    };
     RolloutMetrics {
         ret_mean,
         pnl: pnl_total,
@@ -250,10 +431,10 @@ pub(crate) fn summarize_batch(batch: &RolloutBatch, annualization: f64) -> Rollo
         drawdown,
         commission: batch.commission,
         slippage: batch.slippage,
-        buy_frac: batch.action_counts[0] as f64 / steps,
-        sell_frac: batch.action_counts[1] as f64 / steps,
-        hold_frac: batch.action_counts[2] as f64 / steps,
-        revert_frac: batch.action_counts[3] as f64 / steps,
+        buy_frac: buy_count as f64 / steps,
+        sell_frac: sell_count as f64 / steps,
+        hold_frac: hold_count as f64 / steps,
+        revert_frac: flat_count as f64 / steps,
         mean_max_prob: batch.max_prob_sum / steps,
         entries: batch.entries as f64,
         exits: batch.exits as f64,
@@ -263,6 +444,7 @@ pub(crate) fn summarize_batch(batch: &RolloutBatch, annualization: f64) -> Rollo
         } else {
             0.0
         },
+        profile_entry_counts: batch.profile_entry_counts.map(|count| count as f64),
     }
 }
 
@@ -341,7 +523,8 @@ pub(crate) fn summarize_group(group: &GrpoGroup, annualization: f64) -> RolloutM
         .iter()
         .map(|rollout| rollout.slippage)
         .sum::<f64>();
-    let mut action_counts = [0usize; 4];
+    let mut action_counts = [0usize; PROTECTED_ACTION_DIM];
+    let mut profile_entry_counts = [0usize; 3];
     let mut max_prob_sum = 0.0f64;
     let mut steps = 0usize;
     let mut entries = 0usize;
@@ -352,6 +535,9 @@ pub(crate) fn summarize_group(group: &GrpoGroup, annualization: f64) -> RolloutM
         for (idx, count) in rollout.action_counts.iter().enumerate() {
             action_counts[idx] += *count;
             steps += *count;
+        }
+        for (idx, count) in rollout.profile_entry_counts.iter().enumerate() {
+            profile_entry_counts[idx] += *count;
         }
         max_prob_sum += rollout.max_prob_sum;
         entries += rollout.entries;
@@ -366,6 +552,25 @@ pub(crate) fn summarize_group(group: &GrpoGroup, annualization: f64) -> RolloutM
         .collect();
     let sortino = compute_sortino(&all_returns, annualization, 0.0, 50.0);
     let drawdown = max_drawdown(&all_equity);
+    let direct_action_mode = group
+        .rollouts
+        .first()
+        .is_some_and(|rollout| rollout.direct_action_mode);
+    let (buy_count, sell_count, hold_count, flat_count) = if direct_action_mode {
+        (
+            action_counts[0..3].iter().sum::<usize>(),
+            action_counts[3..6].iter().sum::<usize>(),
+            action_counts[6],
+            action_counts[7],
+        )
+    } else {
+        (
+            action_counts[0],
+            action_counts[1],
+            action_counts[2],
+            action_counts[3],
+        )
+    };
     RolloutMetrics {
         ret_mean,
         pnl: pnl_total,
@@ -374,10 +579,10 @@ pub(crate) fn summarize_group(group: &GrpoGroup, annualization: f64) -> RolloutM
         drawdown,
         commission,
         slippage,
-        buy_frac: action_counts[0] as f64 / steps.max(1) as f64,
-        sell_frac: action_counts[1] as f64 / steps.max(1) as f64,
-        hold_frac: action_counts[2] as f64 / steps.max(1) as f64,
-        revert_frac: action_counts[3] as f64 / steps.max(1) as f64,
+        buy_frac: buy_count as f64 / steps.max(1) as f64,
+        sell_frac: sell_count as f64 / steps.max(1) as f64,
+        hold_frac: hold_count as f64 / steps.max(1) as f64,
+        revert_frac: flat_count as f64 / steps.max(1) as f64,
         mean_max_prob: max_prob_sum / steps.max(1) as f64,
         entries: entries as f64,
         exits: exits as f64,
@@ -387,6 +592,7 @@ pub(crate) fn summarize_group(group: &GrpoGroup, annualization: f64) -> RolloutM
         } else {
             0.0
         },
+        profile_entry_counts: profile_entry_counts.map(|count| count as f64),
     }
 }
 
@@ -409,6 +615,7 @@ pub(crate) fn average_metrics(values: &[RolloutMetrics]) -> RolloutMetrics {
             exits: 0.0,
             flips: 0.0,
             avg_hold: 0.0,
+            profile_entry_counts: [0.0; 3],
         };
     }
 
@@ -428,6 +635,7 @@ pub(crate) fn average_metrics(values: &[RolloutMetrics]) -> RolloutMetrics {
     let mut exits = 0.0;
     let mut flips = 0.0;
     let mut avg_hold = 0.0;
+    let mut profile_entry_counts = [0.0; 3];
     for value in values {
         ret_mean += value.ret_mean;
         pnl += value.pnl;
@@ -445,6 +653,9 @@ pub(crate) fn average_metrics(values: &[RolloutMetrics]) -> RolloutMetrics {
         exits += value.exits;
         flips += value.flips;
         avg_hold += value.avg_hold;
+        for (idx, count) in value.profile_entry_counts.iter().enumerate() {
+            profile_entry_counts[idx] += count;
+        }
     }
 
     let denom = values.len() as f64;
@@ -465,6 +676,7 @@ pub(crate) fn average_metrics(values: &[RolloutMetrics]) -> RolloutMetrics {
         exits: exits / denom,
         flips: flips / denom,
         avg_hold: avg_hold / denom,
+        profile_entry_counts: profile_entry_counts.map(|count| count / denom),
     }
 }
 
@@ -479,6 +691,11 @@ fn rollout_single(
     rng: &mut StdRng,
     greedy: bool,
 ) -> Result<GrpoRollout> {
+    if cfg.learn_exit_profiles {
+        return rollout_single_with_exit_profiles(
+            data, window, policy, env_cfg, cfg, train, device, rng, greedy,
+        );
+    }
     let (start, end) = window;
     let steps = end.saturating_sub(start + 1);
     let obs_dim = data.obs_dim;
@@ -498,7 +715,7 @@ fn rollout_single(
     let mut realized_pnl = 0.0f64;
     let mut commission = 0.0f64;
     let mut slippage = 0.0f64;
-    let mut action_counts = [0usize; 4];
+    let mut action_counts = [0usize; PROTECTED_ACTION_DIM];
     let mut max_prob_sum = 0.0f64;
     let mut entries = 0usize;
     let mut exits = 0usize;
@@ -597,6 +814,140 @@ fn rollout_single(
         commission,
         slippage,
         action_counts,
+        profile_entry_counts: [0; 3],
+        direct_action_mode: false,
+        max_prob_sum,
+        entries,
+        exits,
+        flips,
+        total_trade_bars,
+    })
+}
+
+fn rollout_single_with_exit_profiles(
+    data: &DataSet,
+    window: (usize, usize),
+    policy: &Mlp,
+    env_cfg: &EnvConfig,
+    cfg: &RolloutConfig,
+    train: bool,
+    device: &Device,
+    rng: &mut StdRng,
+    greedy: bool,
+) -> Result<GrpoRollout> {
+    let (start, end) = window;
+    ensure!(
+        end.saturating_sub(start) >= PROTECTED_MIN_WINDOW_BARS,
+        "protected RL needs an initial bar, at least one decision bar and a terminal bar"
+    );
+    let steps = end - start - 2;
+    let obs_dim = data.obs_dim + 2;
+    let mut portfolio = ProtectedPortfolio::new(data.close[start], cfg.initial_balance, env_cfg);
+    let mut equity = cfg.initial_balance;
+    let mut prev_equity = cfg.initial_balance;
+    let mut obs_buf = Vec::with_capacity(steps * obs_dim);
+    let mut act_buf = Vec::with_capacity(steps);
+    let mut logp_buf = Vec::with_capacity(steps);
+    let mut total_reward = 0.0;
+    let mut total_pnl = 0.0;
+    let mut ret_series = Vec::with_capacity(steps + 1);
+    let mut equity_curve = Vec::with_capacity(steps + 2);
+    equity_curve.push(cfg.initial_balance);
+    let mut realized_pnl = 0.0;
+    let mut commission = 0.0;
+    let mut slippage = 0.0;
+    let mut action_counts = [0usize; PROTECTED_ACTION_DIM];
+    let mut profile_entry_counts = [0usize; 3];
+    let mut max_prob_sum = 0.0;
+    let mut entries = 0;
+    let mut exits = 0;
+    let mut flips = 0;
+    let mut total_trade_bars = 0;
+
+    for t in (start + 1)..end {
+        let entry_atr = data.atr_14[t - 1];
+        let action_idx = if t < end - 1 {
+            let mut obs = build_observation(
+                data,
+                t,
+                portfolio.position(),
+                equity,
+                portfolio.unrealized_pnl(),
+                portfolio.realized_pnl(),
+                cfg.initial_balance,
+            );
+            obs.push(portfolio.profile_index() as f32 / 2.0);
+            obs.push(portfolio.normalized_stop_distance(entry_atr) as f32);
+            obs_buf.extend_from_slice(&obs);
+            let obs_tensor = Tensor::from_vec(obs, (1, obs_dim), device)?;
+            let logits = policy.forward(&obs_tensor, train)?;
+            let probs = softmax(&logits, 1)?.squeeze(0)?.to_vec1::<f32>()?;
+            let action_idx = if greedy {
+                argmax_index(&probs) as usize
+            } else {
+                sample_from_probs(&probs, rng)
+            };
+            let action_probability = probs.get(action_idx).copied().unwrap_or(1e-8).max(1e-8);
+            let max_prob = probs.iter().copied().fold(0.0f32, f32::max) as f64;
+            max_prob_sum += max_prob;
+            action_counts[action_idx] += 1;
+            act_buf.push(action_idx as u32);
+            logp_buf.push(action_probability.ln());
+            Some(action_idx)
+        } else {
+            None
+        };
+        let step = portfolio.step(
+            action_idx,
+            t,
+            data.open[t],
+            data._high[t],
+            data._low[t],
+            data.close[t],
+            entry_atr,
+            step_context(data, cfg, t),
+            env_cfg,
+        );
+        equity = step.equity;
+        total_reward += step.reward;
+        total_pnl += step.pnl_change;
+        let denom = if prev_equity.abs() < 1e-8 {
+            1e-8
+        } else {
+            prev_equity
+        };
+        ret_series.push(step.pnl_change / denom);
+        equity_curve.push(equity);
+        prev_equity = equity;
+        realized_pnl += step.realized_pnl_change;
+        commission += step.commission_paid;
+        slippage += step.slippage_paid;
+        if let Some(profile) = step
+            .profile_entry
+            .and_then(|idx| profile_entry_counts.get_mut(idx))
+        {
+            *profile += 1;
+        }
+        entries += step.entries;
+        exits += step.exits;
+        flips += step.flips;
+        total_trade_bars += step.trade_bars;
+    }
+
+    Ok(GrpoRollout {
+        obs: Tensor::from_vec(obs_buf, (steps, obs_dim), device)?,
+        actions: Tensor::from_vec(act_buf, steps, device)?,
+        logp: Tensor::from_vec(logp_buf, steps, device)?,
+        reward: total_reward,
+        pnl: total_pnl,
+        returns: ret_series,
+        equity: equity_curve,
+        realized_pnl,
+        commission,
+        slippage,
+        action_counts,
+        profile_entry_counts,
+        direct_action_mode: true,
         max_prob_sum,
         entries,
         exits,

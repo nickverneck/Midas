@@ -6,6 +6,8 @@ mod logging;
 mod model;
 #[path = "candle/ppo.rs"]
 mod ppo;
+#[path = "candle/protection.rs"]
+mod protection;
 #[path = "candle/rollout.rs"]
 mod rollout;
 #[path = "candle/runtime.rs"]
@@ -13,7 +15,7 @@ mod runtime;
 #[path = "candle/util.rs"]
 mod util;
 
-use anyhow::{Context, bail};
+use anyhow::{Context, bail, ensure};
 use candle_core::{DType, Device};
 use candle_nn::{AdamW, Optimizer, ParamsAdamW, VarBuilder, VarMap};
 use midas_env::bars::BarSelection;
@@ -29,9 +31,11 @@ use grpo::{GrpoConfig, average_grpo_losses, grpo_update};
 use logging::{format_duration, write_rl_log_row};
 use model::build_value;
 use ppo::{PpoConfig, average_losses, ppo_update};
+pub(crate) use protection::ACTION_DIM as PROTECTED_ACTION_DIM;
+use protection::action_catalog;
 use rollout::{
-    RolloutConfig, average_metrics, compute_grpo_advantages, rollout, rollout_group,
-    summarize_batch, summarize_group,
+    PROTECTED_MIN_WINDOW_BARS, RolloutConfig, average_metrics, compute_grpo_advantages, rollout,
+    rollout_group, summarize_batch, summarize_group,
 };
 use runtime::{print_device, resolve_device, runtime_from_device};
 
@@ -39,8 +43,24 @@ use runtime::{print_device, resolve_device, runtime_from_device};
 pub(crate) use model::{Mlp, build_policy, load_checkpoint};
 
 pub fn run(args: Args, mut stack: ml::ResolvedTrainingStack) -> anyhow::Result<()> {
+    ensure!(
+        !args.slow_ema_context || args.learn_exit_profiles,
+        "--slow-ema-context requires --learn-exit-profiles"
+    );
+    if args.learn_exit_profiles {
+        ensure!(
+            args.initial_balance.is_finite() && args.initial_balance > 0.0,
+            "protected RL requires a finite positive --initial-balance"
+        );
+    }
     std::fs::create_dir_all(&args.outdir)?;
     println!("info: run directory {}", args.outdir.display());
+
+    if args.learn_exit_profiles && args.load_checkpoint.is_some() {
+        bail!(
+            "--learn-exit-profiles cannot resume a checkpoint until its action schema is explicitly matched."
+        );
+    }
 
     if !(0.0..1.0).contains(&args.dropout) {
         bail!("--dropout must be in [0, 1), got {}", args.dropout);
@@ -48,11 +68,18 @@ pub fn run(args: Args, mut stack: ml::ResolvedTrainingStack) -> anyhow::Result<(
 
     let device = resolve_device(stack.requested_runtime)?;
     stack.effective_runtime = runtime_from_device(&device);
+    let observation_schema = if args.slow_ema_context {
+        crate::data::OBSERVATION_SCHEMA_PROTECTED_SLOW_EMA
+    } else if args.learn_exit_profiles {
+        crate::data::OBSERVATION_SCHEMA_PROTECTED
+    } else {
+        crate::data::OBSERVATION_SCHEMA_NORMALIZED
+    };
     ml::write_run_metadata(
         &args.outdir.join("training_stack.json"),
         &stack,
         Some(&args.algorithm),
-        Some(crate::data::OBSERVATION_SCHEMA_NORMALIZED),
+        Some(observation_schema),
     )?;
     println!(
         "info: effective runtime resolved to {}",
@@ -91,39 +118,58 @@ pub fn run(args: Args, mut stack: ml::ResolvedTrainingStack) -> anyhow::Result<(
         volume_bar_size: args.volume_bar_size,
         price_source: args.price_source,
     };
-    let train = crate::data::load_dataset_with_schema_and_bars(
-        &train_path,
-        use_globex,
-        crate::data::ObservationSchema::NormalizedV2,
-        bar_selection,
-    )?;
-    let val = crate::data::load_dataset_with_schema_and_bars(
-        &val_path,
-        use_globex,
-        crate::data::ObservationSchema::NormalizedV2,
-        bar_selection,
-    )?;
-    let test = crate::data::load_dataset_with_schema_and_bars(
-        &test_path,
-        use_globex,
-        crate::data::ObservationSchema::NormalizedV2,
-        bar_selection,
-    )?;
-
-    let margin_mode = match args.margin_mode.as_str() {
-        "per-contract" => MarginMode::PerContract,
-        "price" => MarginMode::Price,
-        _ => common::infer_margin_mode(&train_symbol, margin_cfg),
+    let load_dataset = |path: &std::path::Path| {
+        if args.learn_exit_profiles {
+            crate::data::load_protected_dataset(
+                path,
+                use_globex,
+                bar_selection,
+                args.slow_ema_context,
+            )
+        } else {
+            crate::data::load_dataset_with_schema_and_bars(
+                path,
+                use_globex,
+                crate::data::ObservationSchema::NormalizedV2,
+                bar_selection,
+            )
+        }
     };
-    let contract_multiplier = if args.contract_multiplier > 0.0 {
+    let train = load_dataset(&train_path)?;
+    let val = load_dataset(&val_path)?;
+    let test = load_dataset(&test_path)?;
+
+    let margin_mode = if args.learn_exit_profiles {
+        MarginMode::PerContract
+    } else {
+        match args.margin_mode.as_str() {
+            "per-contract" => MarginMode::PerContract,
+            "price" => MarginMode::Price,
+            _ => common::infer_margin_mode(&train_symbol, margin_cfg),
+        }
+    };
+    let contract_multiplier = if args.learn_exit_profiles {
+        args.protection_contract_multiplier
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .context(
+                "protected RL requires an explicit positive --protection-contract-multiplier",
+            )?
+    } else if args.contract_multiplier > 0.0 {
         args.contract_multiplier
     } else {
         1.0
     };
-    let margin_per_contract = args
-        .margin_per_contract
-        .or(margin_cfg)
-        .unwrap_or_else(|| common::infer_margin(&train_symbol));
+    let margin_per_contract = if args.learn_exit_profiles {
+        args.protection_margin_per_contract
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .context(
+                "protected RL requires an explicit positive --protection-margin-per-contract",
+            )?
+    } else {
+        args.margin_per_contract
+            .or(margin_cfg)
+            .unwrap_or_else(|| common::infer_margin(&train_symbol))
+    };
 
     let train = train.with_session(use_globex);
     let val = val.with_session(use_globex);
@@ -134,6 +180,9 @@ pub fn run(args: Args, mut stack: ml::ResolvedTrainingStack) -> anyhow::Result<(
     } else {
         args.full_file || !args.windowed
     };
+    if args.learn_exit_profiles && args.parquet.is_none() {
+        verify_protected_chronology(&train, &val, &test)?;
+    }
     let raw_windows_train = if full_file {
         vec![(0, train.close.len())]
     } else {
@@ -150,17 +199,33 @@ pub fn run(args: Args, mut stack: ml::ResolvedTrainingStack) -> anyhow::Result<(
         midas_env::sampler::windows(test.close.len(), args.window, args.step)
     };
 
-    let feature_warmup = midas_env::features::feature_warmup_bars();
+    let feature_warmup = midas_env::features::feature_warmup_bars().max(if args.slow_ema_context {
+        crate::data::SLOW_EMA_CONTEXT_WARMUP_BARS
+    } else {
+        0
+    });
     let min_window_start = feature_warmup.saturating_sub(1);
     let adjust_windows = |label: &str, windows: Vec<(usize, usize)>| {
         let before = windows.len();
         let adjusted = midas_env::sampler::enforce_min_start(&windows, min_window_start);
-        let dropped = before.saturating_sub(adjusted.len());
-        if dropped > 0 {
+        let warmup_dropped = before.saturating_sub(adjusted.len());
+        if warmup_dropped > 0 {
             println!(
                 "info: dropped {} {} window(s) before feature warmup ({} bars)",
-                dropped, label, feature_warmup
+                warmup_dropped, label, feature_warmup
             );
+        }
+        let mut adjusted = adjusted;
+        if args.learn_exit_profiles {
+            let before_minimum = adjusted.len();
+            adjusted.retain(|(start, end)| end.saturating_sub(*start) >= PROTECTED_MIN_WINDOW_BARS);
+            let too_short = before_minimum.saturating_sub(adjusted.len());
+            if too_short > 0 {
+                println!(
+                    "info: dropped {} protected {} window(s) shorter than {} bars",
+                    too_short, label, PROTECTED_MIN_WINDOW_BARS
+                );
+            }
         }
         adjusted
     };
@@ -175,9 +240,19 @@ pub fn run(args: Args, mut stack: ml::ResolvedTrainingStack) -> anyhow::Result<(
             feature_warmup
         );
     }
+    if args.learn_exit_profiles {
+        ensure!(
+            !windows_val.is_empty() && !windows_test.is_empty(),
+            "protected RL requires at least one validation and one test window after warmup"
+        );
+    }
 
     let env_cfg = EnvConfig {
-        max_position: args.max_position,
+        max_position: if args.learn_exit_profiles {
+            1
+        } else {
+            args.max_position
+        },
         margin_mode,
         contract_multiplier,
         margin_per_contract,
@@ -203,8 +278,50 @@ pub fn run(args: Args, mut stack: ml::ResolvedTrainingStack) -> anyhow::Result<(
         ..EnvConfig::default()
     };
 
-    let obs_dim = train.obs_dim;
-    let action_dim = 4usize;
+    let mut protection_catalog = if args.learn_exit_profiles {
+        let mut catalog = action_catalog();
+        catalog["positionSizing"] =
+            serde_json::json!("one contract maximum; actions target long, short, hold, or flat");
+        catalog["contractMultiplier"] = serde_json::json!(env_cfg.contract_multiplier);
+        catalog["marginPerContract"] = serde_json::json!(env_cfg.margin_per_contract);
+        catalog["startingBalance"] = serde_json::json!(args.initial_balance);
+        catalog["observationSchema"] = serde_json::json!(observation_schema);
+        catalog["slowEmaContext"] = serde_json::json!({
+            "enabled": args.slow_ema_context,
+            "periods": if args.slow_ema_context { vec![560, 612] } else { Vec::<usize>::new() },
+            "warmupBars": if args.slow_ema_context { crate::data::SLOW_EMA_CONTEXT_WARMUP_BARS } else { 0 },
+            "features": if args.slow_ema_context {
+                crate::data::SLOW_EMA_CONTEXT_FEATURE_NAMES.to_vec()
+            } else {
+                Vec::<&str>::new()
+            },
+        });
+        catalog["commissionRoundTurn"] = serde_json::json!(env_cfg.commission_round_turn);
+        catalog["slippagePerContractPerSide"] = serde_json::json!(env_cfg.slippage_per_contract);
+        std::fs::write(
+            args.outdir.join("protection_profiles.json"),
+            format!("{}\n", serde_json::to_string_pretty(&catalog)?),
+        )?;
+        let stack_path = args.outdir.join("training_stack.json");
+        let mut stack_metadata: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&stack_path)?)?;
+        stack_metadata["actionSchema"] = serde_json::json!(protection::ACTION_SCHEMA);
+        stack_metadata["protectionProfiles"] = serde_json::json!("protection_profiles.json");
+        std::fs::write(
+            stack_path,
+            format!("{}\n", serde_json::to_string_pretty(&stack_metadata)?),
+        )?;
+        Some(catalog)
+    } else {
+        None
+    };
+
+    let obs_dim = train.obs_dim + if args.learn_exit_profiles { 2 } else { 0 };
+    let action_dim = if args.learn_exit_profiles {
+        PROTECTED_ACTION_DIM
+    } else {
+        4usize
+    };
     let use_grpo = args.algorithm == "grpo";
 
     let mut varmap = VarMap::new();
@@ -282,6 +399,7 @@ pub fn run(args: Args, mut stack: ml::ResolvedTrainingStack) -> anyhow::Result<(
         lam: args.lam,
         initial_balance: args.initial_balance,
         ignore_session: args.ignore_session,
+        learn_exit_profiles: args.learn_exit_profiles,
     };
     let ppo_cfg = PpoConfig {
         clip: args.clip,
@@ -364,7 +482,11 @@ pub fn run(args: Args, mut stack: ml::ResolvedTrainingStack) -> anyhow::Result<(
 
         let train_summary = average_metrics(&train_metrics);
 
-        let eval_count = args.eval_windows.min(windows_val.len()).max(1);
+        let eval_count = if args.eval_windows == 0 {
+            windows_val.len()
+        } else {
+            args.eval_windows.min(windows_val.len())
+        };
         let mut eval_metrics = Vec::with_capacity(eval_count);
         for window in windows_val.iter().take(eval_count) {
             if use_grpo {
@@ -463,7 +585,24 @@ pub fn run(args: Args, mut stack: ml::ResolvedTrainingStack) -> anyhow::Result<(
                 "eval_sortino": eval_summary.sortino,
                 "eval_drawdown": eval_summary.drawdown,
                 "seed": seed,
+                "action_schema": if args.learn_exit_profiles { protection::ACTION_SCHEMA } else { "legacy-incremental-v1" },
+                "profile_entry_counts": eval_summary.profile_entry_counts,
             });
+            if let Some(catalog) = &mut protection_catalog {
+                catalog["validationAverageProfileEntriesPerWindow"] =
+                    serde_json::json!(eval_summary.profile_entry_counts);
+                catalog["validationActionFractions"] = serde_json::json!({
+                    "long": eval_summary.buy_frac,
+                    "short": eval_summary.sell_frac,
+                    "hold": eval_summary.hold_frac,
+                    "flat": eval_summary.revert_frac,
+                });
+                catalog["validationRunUsesSameDataset"] = serde_json::json!(args.parquet.is_some());
+                std::fs::write(
+                    args.outdir.join("protection_profiles.json"),
+                    format!("{}\n", serde_json::to_string_pretty(catalog)?),
+                )?;
+            }
             std::fs::write(
                 args.outdir.join("best_validation.json"),
                 format!("{}\n", serde_json::to_string_pretty(&metadata)?),
@@ -557,7 +696,11 @@ pub fn run(args: Args, mut stack: ml::ResolvedTrainingStack) -> anyhow::Result<(
         );
     }
 
-    let eval_count = args.eval_windows.min(windows_test.len()).max(1);
+    let eval_count = if args.eval_windows == 0 {
+        windows_test.len()
+    } else {
+        args.eval_windows.min(windows_test.len())
+    };
     let mut test_metrics = Vec::with_capacity(eval_count);
     for window in windows_test.iter().take(eval_count) {
         if use_grpo {
@@ -591,10 +734,81 @@ pub fn run(args: Args, mut stack: ml::ResolvedTrainingStack) -> anyhow::Result<(
         }
     }
     let test_summary = average_metrics(&test_metrics);
+    let evaluated_test_windows = windows_test
+        .iter()
+        .take(eval_count)
+        .copied()
+        .collect::<Vec<_>>();
+    let overlapping_windows = evaluated_test_windows
+        .windows(2)
+        .any(|pair| pair[0].1 > pair[1].0);
+    let test_time_range = evaluated_test_windows
+        .first()
+        .and_then(|(start, _)| {
+            let end = evaluated_test_windows.last()?.1.saturating_sub(1);
+            test.datetime_ns.as_ref().and_then(|timestamps| {
+                timestamps
+                    .get(*start)
+                    .zip(timestamps.get(end))
+                    .map(|(from, to)| {
+                        serde_json::json!({
+                            "kind": "evaluated-windows",
+                            "start": timestamp_rfc3339(*from),
+                            "end": timestamp_rfc3339(*to),
+                        })
+                    })
+            })
+        })
+        .or_else(|| {
+            test.datetime_ns.as_ref().and_then(|timestamps| {
+                timestamps.first().zip(timestamps.last()).map(|(from, to)| {
+                    serde_json::json!({
+                        "kind": "source-test-split",
+                        "start": timestamp_rfc3339(*from),
+                        "end": timestamp_rfc3339(*to),
+                    })
+                })
+            })
+        });
     println!(
         "test | ret {:.4} | pnl {:.4} | sortino {:.4} | mdd {:.4}",
         test_summary.ret_mean, test_summary.pnl, test_summary.sortino, test_summary.drawdown
     );
+    let test_report = serde_json::json!({
+        "schemaVersion": 1,
+        "evaluationDataset": "test",
+        "sameDatasetAsTraining": args.parquet.is_some(),
+        "evaluationWindowCount": test_metrics.len(),
+        "availableWindowCount": windows_test.len(),
+        "evaluatedAllEligibleWindows": test_metrics.len() == windows_test.len(),
+        "windowBars": evaluated_test_windows.first().map(|(start, end)| end.saturating_sub(*start)),
+        "configuredWindowBars": if full_file { None } else { Some(args.window) },
+        "stepBars": if full_file { None } else { Some(args.step) },
+        "overlappingWindows": overlapping_windows,
+        "timeRange": test_time_range,
+        "actionMode": if args.learn_exit_profiles { "direct" } else { "legacy-incremental" },
+        "pnl": test_summary.pnl,
+        "realizedPnl": test_summary.realized_pnl,
+        "sortino": test_summary.sortino,
+        "maxDrawdown": test_summary.drawdown,
+        "commission": test_summary.commission,
+        "slippage": test_summary.slippage,
+        "entries": test_summary.entries,
+        "exits": test_summary.exits,
+        "flips": test_summary.flips,
+        "averageHoldBars": test_summary.avg_hold,
+        "actionFractions": {
+            "long": test_summary.buy_frac,
+            "short": test_summary.sell_frac,
+            "hold": test_summary.hold_frac,
+            "flat": test_summary.revert_frac,
+        },
+        "averageProfileEntryCounts": test_summary.profile_entry_counts,
+    });
+    std::fs::write(
+        args.outdir.join("test_summary.json"),
+        format!("{}\n", serde_json::to_string_pretty(&test_report)?),
+    )?;
     if let Some(epoch) = best_eval_epoch {
         println!(
             "best validation checkpoint: epoch {} | eval fitness {:.4}",
@@ -621,5 +835,57 @@ pub fn run(args: Args, mut stack: ml::ResolvedTrainingStack) -> anyhow::Result<(
         final_path.display()
     );
 
+    Ok(())
+}
+
+fn timestamp_rfc3339(timestamp_ns: i64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp_nanos(timestamp_ns)
+        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+}
+
+fn verify_protected_chronology(
+    train: &crate::data::DataSet,
+    validation: &crate::data::DataSet,
+    test: &crate::data::DataSet,
+) -> anyhow::Result<()> {
+    fn bounds(name: &str, data: &crate::data::DataSet) -> anyhow::Result<(i64, i64)> {
+        let timestamps = data
+            .datetime_ns
+            .as_ref()
+            .with_context(|| format!("protected RL requires timestamps in the {name} split"))?;
+        ensure!(
+            timestamps.len() == data.close.len() && !timestamps.is_empty(),
+            "protected RL requires one timestamp per {name} bar"
+        );
+        ensure!(
+            timestamps.windows(2).all(|pair| pair[0] < pair[1]),
+            "protected RL requires strictly increasing timestamps in the {name} split"
+        );
+        Ok((
+            timestamps[0],
+            *timestamps.last().expect("nonempty timestamps"),
+        ))
+    }
+
+    let train_bounds = bounds("train", train)?;
+    let validation_bounds = bounds("validation", validation)?;
+    let test_bounds = bounds("test", test)?;
+    ensure!(
+        train_bounds.1 < validation_bounds.0,
+        "protected RL train and validation splits overlap or are out of chronological order"
+    );
+    ensure!(
+        validation_bounds.1 < test_bounds.0,
+        "protected RL validation and test splits overlap or are out of chronological order"
+    );
+    println!(
+        "info: chronological split confirmed (train {}..{}, validation {}..{}, test {}..{})",
+        train_bounds.0,
+        train_bounds.1,
+        validation_bounds.0,
+        validation_bounds.1,
+        test_bounds.0,
+        test_bounds.1
+    );
     Ok(())
 }
