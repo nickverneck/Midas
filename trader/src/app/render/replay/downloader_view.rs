@@ -26,22 +26,37 @@ impl App {
             .as_ref()
             .map(|contract| format!("{} (#{} exact)", contract.name, contract.id))
             .unwrap_or_else(|| "not selected".to_string());
-        let mut form_lines = if compact && downloader.ninja_stream {
-            vec![
-                Line::from("Workflow: Hosted Replay stream | Esc back"),
-                Line::from("↓ More settings + Start below; Tab scrolls"),
-            ]
+        let stream_market =
+            downloader.ninja_stream && downloader.stream_stage == StreamReplayStage::Market;
+        let mut form_lines = if downloader.ninja_stream {
+            let step = if stream_market {
+                "Step 2 of 2 · Instrument and bars"
+            } else {
+                "Step 1 of 2 · Replay session"
+            };
+            if compact {
+                vec![
+                    Line::from(format!(
+                        "Hosted Replay · {step} | Esc {}",
+                        if stream_market { "back" } else { "cancel" }
+                    )),
+                    Line::from("↓ More settings + Start below; Tab scrolls"),
+                ]
+            } else {
+                vec![
+                    Line::from(format!("Workflow: hosted NinjaTrader Replay · {step}")),
+                    Line::from(
+                        "Keys: Tab/↑↓ move | ←→ change | type to edit | Enter next/start | Esc back",
+                    ),
+                ]
+            }
         } else {
             vec![
                 Line::from(format!(
                     "Workflow: {} | Esc returns to library",
-                    if downloader.ninja_stream {
-                        "direct NinjaTrader stream"
-                    } else {
-                        match downloader.workflow {
-                            ReplayDownloadWorkflow::New => "New dataset",
-                            ReplayDownloadWorkflow::Extend => "Extend / refresh",
-                        }
+                    match downloader.workflow {
+                        ReplayDownloadWorkflow::New => "New dataset",
+                        ReplayDownloadWorkflow::Extend => "Extend / refresh",
                     }
                 )),
                 Line::from(
@@ -50,11 +65,92 @@ impl App {
             ]
         };
         if downloader.ninja_stream {
-            form_lines.extend([
-                Line::from("Market data: NinjaTrader hosted Replay"),
-                Line::from("Strategy orders/fills: hosted NinjaTrader Replay account"),
-                Line::from("Authentication: NinjaTrader browser token"),
-            ]);
+            if stream_market {
+                form_lines.extend([
+                    Line::from("Market data: NinjaTrader hosted Replay"),
+                    Line::from("Strategy orders/fills: hosted NinjaTrader Replay account"),
+                    Line::from("Authentication: NinjaTrader browser token"),
+                    styled_line(
+                        format!("Instrument query: {}", downloader.instrument_query),
+                        self.focus == Focus::ReplayDownloadInstrument,
+                    ),
+                    styled_line(
+                        format!("Exact contract: {exact_label}"),
+                        self.focus == Focus::ReplayDownloadContract,
+                    ),
+                    styled_line(
+                        format!("Bar type: {}", downloader.bar_type.kind().label()),
+                        self.focus == Focus::ReplayDownloadBarType,
+                    ),
+                    styled_line(
+                        format!("Bar value: {}", downloader.bar_type.value()),
+                        self.focus == Focus::ReplayDownloadBarValue,
+                    ),
+                    styled_line(
+                        format!("Candles: {}", downloader.candle_mode.label()),
+                        self.focus == Focus::ReplayDownloadCandleMode,
+                    ),
+                    Line::from(format!(
+                        "Strategy: {} (configured next on F3)",
+                        self.strategy.summary_label()
+                    )),
+                    Line::from(
+                        "Clock starts paused; arming the strategy begins playback at the configured speed.",
+                    ),
+                ]);
+                form_lines.push(styled_line(
+                    if compact {
+                        "[Enter] Start stream (paused)".to_string()
+                    } else {
+                        "[Enter] Start paused replay stream".to_string()
+                    },
+                    self.focus == Focus::ReplayDownloadSubmit,
+                ));
+            } else {
+                form_lines.extend([
+                    styled_line(
+                        format!("Start date UTC: {}", downloader.start_date),
+                        self.focus == Focus::ReplayDownloadStart,
+                    ),
+                    styled_line(
+                        format!("Start time UTC: {} (HH:MM)", downloader.start_time_utc),
+                        self.focus == Focus::ReplayDownloadStartTime,
+                    ),
+                    styled_line(
+                        format!("Speed after arming: {}%", downloader.replay_speed_percent),
+                        self.focus == Focus::ReplayDownloadSpeed,
+                    ),
+                    styled_line(
+                        format!(
+                            "Initial balance ({}): {}",
+                            self.base_config.replay_account_currency,
+                            self.replay_initial_capital_text()
+                        ),
+                        self.focus == Focus::ReplayInitialCapital,
+                    ),
+                    styled_line(
+                        format!(
+                            "End date UTC: {} (optional; set both end fields to stop)",
+                            downloader.end_date
+                        ),
+                        self.focus == Focus::ReplayDownloadEnd,
+                    ),
+                    styled_line(
+                        format!(
+                            "End time UTC: {} (optional HH:MM; both fields needed for an end)",
+                            downloader.end_time_utc
+                        ),
+                        self.focus == Focus::ReplayDownloadEndTime,
+                    ),
+                    Line::from(
+                        "Next: choose the instrument and bars. The clock starts paused; no instrument is needed on this screen.",
+                    ),
+                ]);
+                form_lines.push(styled_line(
+                    "[Enter] Continue: choose instrument".to_string(),
+                    self.focus == Focus::ReplayDownloadSubmit,
+                ));
+            }
         } else {
             form_lines.extend([
                 styled_line(
@@ -65,102 +161,59 @@ impl App {
                     format!("Environment: {}", downloader.env.label()),
                     self.focus == Focus::ReplayDownloadEnv,
                 ),
+                styled_line(
+                    format!("Instrument query: {}", downloader.instrument_query),
+                    self.focus == Focus::ReplayDownloadInstrument,
+                ),
+                styled_line(
+                    format!("Exact contract: {exact_label}"),
+                    self.focus == Focus::ReplayDownloadContract,
+                ),
             ]);
-        }
-        form_lines.extend([
-            styled_line(
-                format!("Instrument query: {}", downloader.instrument_query),
-                self.focus == Focus::ReplayDownloadInstrument,
-            ),
-            styled_line(
-                format!("Exact contract: {exact_label}"),
-                self.focus == Focus::ReplayDownloadContract,
-            ),
-        ]);
-        form_lines.push(styled_line(
-            format!(
-                "{}: {}",
-                if downloader.hosted_market_replay || downloader.ninja_stream {
-                    "Start date UTC"
-                } else {
-                    "Coverage start UTC"
-                },
-                downloader.start_date
-            ),
-            self.focus == Focus::ReplayDownloadStart,
-        ));
-        if downloader.hosted_market_replay || downloader.ninja_stream {
-            form_lines.push(styled_line(
-                format!("Start time UTC: {} (HH:MM)", downloader.start_time_utc),
-                self.focus == Focus::ReplayDownloadStartTime,
-            ));
-        }
-        form_lines.push(styled_line(
-            format!(
-                "{}: {}{}",
-                if downloader.hosted_market_replay || downloader.ninja_stream {
-                    "End date UTC"
-                } else {
-                    "Coverage end UTC"
-                },
-                downloader.end_date,
-                if downloader.ninja_stream {
-                    " (optional; set both end fields to stop)"
-                } else if downloader.hosted_market_replay {
-                    " (exclusive)"
-                } else {
-                    " (inclusive)"
-                }
-            ),
-            self.focus == Focus::ReplayDownloadEnd,
-        ));
-        if downloader.hosted_market_replay || downloader.ninja_stream {
             form_lines.push(styled_line(
                 format!(
-                    "End time UTC: {} ({})",
-                    downloader.end_time_utc,
-                    if downloader.ninja_stream {
-                        "optional HH:MM; both fields needed for an end"
+                    "{}: {}",
+                    if downloader.hosted_market_replay {
+                        "Start date UTC"
                     } else {
-                        "HH:MM, exclusive"
+                        "Coverage start UTC"
+                    },
+                    downloader.start_date
+                ),
+                self.focus == Focus::ReplayDownloadStart,
+            ));
+            if downloader.hosted_market_replay {
+                form_lines.push(styled_line(
+                    format!("Start time UTC: {} (HH:MM)", downloader.start_time_utc),
+                    self.focus == Focus::ReplayDownloadStartTime,
+                ));
+            }
+            form_lines.push(styled_line(
+                format!(
+                    "{}: {}{}",
+                    if downloader.hosted_market_replay {
+                        "End date UTC"
+                    } else {
+                        "Coverage end UTC"
+                    },
+                    downloader.end_date,
+                    if downloader.hosted_market_replay {
+                        " (exclusive)"
+                    } else {
+                        " (inclusive)"
                     }
                 ),
-                self.focus == Focus::ReplayDownloadEndTime,
+                self.focus == Focus::ReplayDownloadEnd,
             ));
-        }
-        if downloader.ninja_stream {
-            form_lines.extend([
-                styled_line(
+            if downloader.hosted_market_replay {
+                form_lines.push(styled_line(
                     format!(
-                        "Initial balance ({}): {}",
-                        self.base_config.replay_account_currency,
-                        self.replay_initial_capital_text()
+                        "End time UTC: {} (HH:MM, exclusive)",
+                        downloader.end_time_utc
                     ),
-                    self.focus == Focus::ReplayInitialCapital,
-                ),
-                styled_line(
-                    format!("Speed after arming: {}%", downloader.replay_speed_percent),
-                    self.focus == Focus::ReplayDownloadSpeed,
-                ),
-                styled_line(
-                    format!("Bar type: {}", downloader.bar_type.kind().label()),
-                    self.focus == Focus::ReplayDownloadBarType,
-                ),
-                styled_line(
-                    format!("Bar value: {}", downloader.bar_type.value()),
-                    self.focus == Focus::ReplayDownloadBarValue,
-                ),
-                styled_line(
-                    format!("Candles: {}", downloader.candle_mode.label()),
-                    self.focus == Focus::ReplayDownloadCandleMode,
-                ),
-                Line::from(format!(
-                    "Strategy: {} (arm later via dashboard F3)",
-                    self.strategy.summary_label()
-                )),
-                Line::from("Stream starts paused; choose and arm with F3 on dashboard."),
-            ]);
-        } else {
+                    self.focus == Focus::ReplayDownloadEndTime,
+                ));
+            }
             form_lines.push(styled_line(
                 format!("Source: {source_label} (Left/Right cycles sources)"),
                 self.focus == Focus::ReplayDownloadSource,
@@ -200,21 +253,15 @@ impl App {
                     self.focus == Focus::ReplayDownloadCacheRoot,
                 ),
             ]);
-        }
-        form_lines.push(styled_line(
-            if downloader.ninja_stream {
-                if compact {
-                    "[Enter] Start stream (paused)".to_string()
+            form_lines.push(styled_line(
+                if downloader.hosted_market_replay {
+                    "[Enter] Start capture (resets hosted replay session)".to_string()
                 } else {
-                    "[Enter] Start direct stream (starts paused)".to_string()
-                }
-            } else if downloader.hosted_market_replay {
-                "[Enter] Start capture (resets hosted replay session)".to_string()
-            } else {
-                "[Enter] Start read-only download".to_string()
-            },
-            self.focus == Focus::ReplayDownloadSubmit,
-        ));
+                    "[Enter] Start read-only download".to_string()
+                },
+                self.focus == Focus::ReplayDownloadSubmit,
+            ));
+        }
         let form_scroll = focused_paragraph_scroll_offset(&form_lines, columns[0]);
         let form = Paragraph::new(form_lines)
             .block(
@@ -222,9 +269,15 @@ impl App {
                     .borders(Borders::ALL)
                     .title(if downloader.ninja_stream {
                         if compact {
-                            "Hosted Replay Setup ↓"
+                            if stream_market {
+                                "Hosted Replay · Step 2/2 ↓"
+                            } else {
+                                "Hosted Replay · Step 1/2 ↓"
+                            }
+                        } else if stream_market {
+                            "NinjaTrader Replay · Instrument and Bars"
                         } else {
-                            "NinjaTrader Stream Replay"
+                            "NinjaTrader Replay · Replay Session"
                         }
                     } else {
                         "Dataset Downloader"
@@ -242,38 +295,79 @@ impl App {
                 [Constraint::Percentage(52), Constraint::Percentage(48)]
             })
             .split(columns[1]);
-        let results = if downloader.contract_results.is_empty() {
-            vec![ListItem::new(Line::from("Enter on Instrument to search"))]
-        } else {
-            downloader
-                .contract_results
-                .iter()
-                .enumerate()
-                .map(|(index, contract)| {
-                    ListItem::new(styled_line(
+        if downloader.ninja_stream && !stream_market {
+            let summary = Paragraph::new(vec![
+                Line::from("Step 1 configures the Replay session only."),
+                Line::from("No instrument or bars are requested here."),
+                Line::from(format!(
+                    "Start: {} {} UTC",
+                    downloader.start_date, downloader.start_time_utc
+                )),
+                Line::from(format!(
+                    "Speed after arming: {}%",
+                    downloader.replay_speed_percent
+                )),
+                Line::from(format!(
+                    "Initial balance: {} {}",
+                    self.replay_initial_capital_text(),
+                    self.base_config.replay_account_currency
+                )),
+                Line::from(format!(
+                    "End: {}",
+                    if downloader.end_date.trim().is_empty()
+                        && downloader.end_time_utc.trim().is_empty()
+                    {
+                        "open until Stop".to_string()
+                    } else {
                         format!(
-                            "{} #{} | {}",
-                            contract.name, contract.id, contract.description
-                        ),
-                        self.focus == Focus::ReplayDownloadContract
-                            && index == downloader.selected_contract,
-                    ))
-                })
-                .collect()
-        };
-        let contracts = List::new(results)
+                            "{} {} UTC (exclusive)",
+                            downloader.end_date, downloader.end_time_utc
+                        )
+                    }
+                )),
+                Line::from("Next: choose the instrument, bars, and strategy."),
+            ])
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .title("Exact Contract"),
+                    .title("Replay Session"),
             )
-            .scroll_padding(1);
-        let mut contract_state = focused_list_state(
-            self.focus == Focus::ReplayDownloadContract,
-            downloader.selected_contract,
-            downloader.contract_results.len(),
-        );
-        frame.render_stateful_widget(contracts, right[0], &mut contract_state);
+            .wrap(Wrap { trim: true });
+            frame.render_widget(summary, right[0]);
+        } else {
+            let results = if downloader.contract_results.is_empty() {
+                vec![ListItem::new(Line::from("Enter on Instrument to search"))]
+            } else {
+                downloader
+                    .contract_results
+                    .iter()
+                    .enumerate()
+                    .map(|(index, contract)| {
+                        ListItem::new(styled_line(
+                            format!(
+                                "{} #{} | {}",
+                                contract.name, contract.id, contract.description
+                            ),
+                            self.focus == Focus::ReplayDownloadContract
+                                && index == downloader.selected_contract,
+                        ))
+                    })
+                    .collect()
+            };
+            let contracts = List::new(results)
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title("Exact Contract"),
+                )
+                .scroll_padding(1);
+            let mut contract_state = focused_list_state(
+                self.focus == Focus::ReplayDownloadContract,
+                downloader.selected_contract,
+                downloader.contract_results.len(),
+            );
+            frame.render_stateful_widget(contracts, right[0], &mut contract_state);
+        }
 
         let estimate = match (downloader.estimated_rows, downloader.estimated_bytes) {
             (Some(rows), Some(bytes)) => format!("{rows} rows / {bytes} bytes"),
@@ -287,14 +381,32 @@ impl App {
         };
         let mut status_lines = Vec::new();
         if downloader.ninja_stream {
-            status_lines.extend([
-                Line::from("Direct live Replay stream on the authenticated Replay host."),
-                Line::from("Only its unique session-sync account can receive strategy orders."),
-                Line::from(
-                    "Clock starts paused; choose a strategy and explicitly arm it to resume.",
-                ),
-                Line::from("Leave both end fields blank to stream until Stop; set both to stop at a UTC time."),
-            ]);
+            if stream_market {
+                status_lines.extend([
+                    Line::from("Step 2 of 2: choose the instrument and bar settings."),
+                    Line::from("Direct live Replay stream on the authenticated Replay host."),
+                    Line::from(
+                        "Only its unique session-sync account can receive strategy orders.",
+                    ),
+                    Line::from(
+                        "Clock starts paused; choose a strategy and explicitly arm it to resume.",
+                    ),
+                    Line::from(
+                        "Leave both end fields blank to stream until Stop; set both to stop at a UTC time.",
+                    ),
+                ]);
+            } else {
+                status_lines.extend([
+                    Line::from("Step 1 of 2: configure the Replay session."),
+                    Line::from("No instrument or bars are needed on this screen."),
+                    Line::from(
+                        "The clock starts paused; arming a strategy begins playback at the configured speed.",
+                    ),
+                    Line::from(
+                        "Instrument, bars, and the strategy are chosen next; the temporary Replay account is created when the paused stream opens.",
+                    ),
+                ]);
+            }
         } else if downloader.hosted_market_replay {
             status_lines.push(Line::from(
                 "Capture resets your single active hosted Replay session.",

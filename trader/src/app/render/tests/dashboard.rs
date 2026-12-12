@@ -150,6 +150,71 @@ fn stopped_hosted_replay_dashboard_hides_stale_armed_engine_summary() {
 
 #[cfg(feature = "replay")]
 #[test]
+fn opening_strategy_screen_pauses_hosted_replay_clock_and_remembers_speed() {
+    let mut app = App::new(AppConfig::default());
+    let (cmd_tx, mut cmd_rx) = unbounded_channel();
+    app.screen = Screen::Dashboard;
+    app.session_kind = crate::broker::SessionKind::NinjaTraderReplay;
+    app.hosted_replay_stream_connected = true;
+    app.hosted_replay_speed = Some(crate::broker::NinjaTraderReplaySpeed::new(200).unwrap());
+    app.strategy_runtime.armed = true;
+
+    app.handle_key(key(KeyCode::F(3)), &cmd_tx);
+
+    assert_eq!(app.screen, Screen::Strategy);
+    match cmd_rx.try_recv().expect("pause command") {
+        ServiceCommand::SetNinjaTraderReplaySpeed { speed } => {
+            assert_eq!(speed.percent(), 0);
+        }
+        _ => panic!("expected a Replay speed command"),
+    }
+    assert_eq!(
+        app.ninja_replay_resume_speed
+            .map(crate::broker::NinjaTraderReplaySpeed::percent),
+        Some(200)
+    );
+    assert_eq!(
+        app.hosted_replay_speed
+            .map(crate::broker::NinjaTraderReplaySpeed::percent),
+        Some(0)
+    );
+    assert!(app.status.contains("Replay clock paused"));
+}
+
+#[cfg(feature = "replay")]
+#[test]
+fn disarming_hosted_replay_strategy_pauses_the_clock() {
+    let mut app = App::new(AppConfig::default());
+    let (cmd_tx, mut cmd_rx) = unbounded_channel();
+    app.screen = Screen::Dashboard;
+    app.focus = Focus::AccountList;
+    app.session_kind = crate::broker::SessionKind::NinjaTraderReplay;
+    app.hosted_replay_stream_connected = true;
+    app.hosted_replay_speed = Some(crate::broker::NinjaTraderReplaySpeed::new(100).unwrap());
+    app.strategy_runtime.armed = true;
+    app.capabilities.automated_orders = true;
+
+    app.handle_key(key(KeyCode::Char('d')), &cmd_tx);
+
+    match cmd_rx.try_recv().expect("pause command") {
+        ServiceCommand::SetNinjaTraderReplaySpeed { speed } => {
+            assert_eq!(speed.percent(), 0);
+        }
+        _ => panic!("expected a Replay speed command"),
+    }
+    assert!(matches!(
+        cmd_rx.try_recv(),
+        Ok(ServiceCommand::DisarmExecutionStrategy { .. })
+    ));
+    assert_eq!(
+        app.hosted_replay_speed
+            .map(crate::broker::NinjaTraderReplaySpeed::percent),
+        Some(0)
+    );
+}
+
+#[cfg(feature = "replay")]
+#[test]
 fn hosted_replay_speed_error_gives_a_next_step_without_sending_change() {
     let mut app = App::new(AppConfig::default());
     let (cmd_tx, mut cmd_rx) = unbounded_channel();

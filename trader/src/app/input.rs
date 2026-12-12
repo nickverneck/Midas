@@ -76,6 +76,9 @@ impl App {
                 return;
             }
             KeyCode::F(3) => {
+                // Parameter edits must not consume Replay time; pause before
+                // the strategy screen can change the running configuration.
+                self.pause_hosted_replay_clock(cmd_tx, "strategy configuration");
                 self.screen = Screen::Strategy;
                 self.focus = Focus::StrategyKind;
                 return;
@@ -142,6 +145,12 @@ impl App {
                         return;
                     }
                     if self.session_mode == EngineCreateMode::LiveReplay {
+                        if self.replay_downloader.ninja_stream
+                            && self.replay_downloader.stream_stage == StreamReplayStage::Market
+                        {
+                            self.return_to_ninjatrader_stream_session();
+                            return;
+                        }
                         self.replay_view = ReplayView::Library;
                         self.session_mode = EngineCreateMode::Broker;
                         self.session_kind = SessionKind::Live;
@@ -205,6 +214,7 @@ impl App {
             if !self.automated_strategy_affordance_visible() {
                 return;
             }
+            self.pause_hosted_replay_clock(cmd_tx, "strategy disarmed");
             self.manual_disarm_native_strategy(cmd_tx);
             return;
         }

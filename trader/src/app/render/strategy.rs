@@ -833,8 +833,13 @@ impl App {
                         #[cfg(feature = "replay")]
                         {
                             self.screen = Screen::Replay;
-                            self.replay_view = ReplayView::StreamSetup;
-                            self.focus = Focus::ReplayDownloadInstrument;
+                            if self.replay_downloader.ninja_stream {
+                                self.replay_view = ReplayView::StreamSetup;
+                                self.replay_downloader.stream_stage = StreamReplayStage::Session;
+                                self.focus = Focus::ReplayDownloadStart;
+                            } else {
+                                self.open_ninjatrader_stream_setup();
+                            }
                             self.status = readiness.blockers.first().cloned().unwrap_or_else(|| {
                                 "Start a hosted Replay stream before evaluating strategy readiness."
                                     .to_string()

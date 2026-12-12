@@ -72,7 +72,11 @@ fn disconnected_live_replay_setup_does_not_claim_a_stream_was_stopped() {
     assert_eq!(app.replay_downloader.phase, ReplayDownloadPhase::Ready);
     assert_eq!(
         app.replay_downloader.phase_message,
-        "No active Replay stream. Configure and start one when ready."
+        "No active Replay stream. Configure the session, then choose instrument and bars."
+    );
+    assert_eq!(
+        app.replay_downloader.stream_stage,
+        StreamReplayStage::Session
     );
 }
 
@@ -421,7 +425,12 @@ fn creating_live_replay_engine_opens_direct_stream_setup() {
     assert!(app.replay_downloader.ninja_stream);
     assert_eq!(app.session_mode, EngineCreateMode::LiveReplay);
     assert_eq!(app.session_kind, SessionKind::NinjaTraderReplay);
-    assert!(app.status.contains("hosted Replay account"));
+    assert_eq!(
+        app.replay_downloader.stream_stage,
+        StreamReplayStage::Session
+    );
+    assert_eq!(app.focus, Focus::ReplayDownloadStart);
+    assert!(app.status.contains("Market Replay session"));
 }
 
 #[cfg(feature = "replay")]

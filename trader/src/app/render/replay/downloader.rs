@@ -22,16 +22,30 @@ impl App {
         let config = self.current_config();
         let mut replay_setup = ReplayDownloaderState::new(&config);
         replay_setup.ninja_stream = true;
+        replay_setup.stream_stage = StreamReplayStage::Session;
         replay_setup.replay_speed_percent = 100;
         replay_setup.end_date.clear();
         replay_setup.end_time_utc.clear();
         replay_setup.phase = ReplayDownloadPhase::Ready;
         replay_setup.phase_message =
-            "Stream starts paused. Choose a strategy and explicitly arm it to begin.".to_string();
+            "Configure the replay session. The clock starts paused; choose instrument and bars next."
+                .to_string();
         self.replay_downloader = replay_setup;
         self.replay_view = ReplayView::StreamSetup;
-        self.focus = Focus::ReplayDownloadInstrument;
-        self.status = "Configure direct NinjaTrader Stream Replay. This streams into NinjaTrader's hosted Replay account.".to_string();
+        self.focus = Focus::ReplayDownloadStart;
+        self.status = "Configure a NinjaTrader Market Replay session. No instrument is needed yet."
+            .to_string();
+    }
+
+    #[cfg(feature = "replay")]
+    pub(in crate::app) fn return_to_ninjatrader_stream_session(&mut self) {
+        self.replay_downloader.stream_stage = StreamReplayStage::Session;
+        self.replay_downloader.phase = ReplayDownloadPhase::Ready;
+        self.replay_downloader.phase_message =
+            "Replay session retained. Adjust the date, time, speed, or balance; choose instrument and bars again to restart."
+                .to_string();
+        self.focus = Focus::ReplayDownloadStart;
+        self.status = self.replay_downloader.phase_message.clone();
     }
 
     #[cfg(not(feature = "replay"))]
@@ -150,6 +164,14 @@ impl App {
         key: KeyEvent,
         cmd_tx: &ServiceCommandSender,
     ) {
+        if self.replay_downloader.ninja_stream
+            && self.replay_downloader.stream_stage == StreamReplayStage::Market
+            && self.focus == Focus::ReplayDownloadInstrument
+            && key.code == KeyCode::BackTab
+        {
+            self.return_to_ninjatrader_stream_session();
+            return;
+        }
         match key.code {
             KeyCode::BackTab => {
                 self.focus = self.prev_replay_focus();
@@ -469,6 +491,24 @@ impl App {
     #[cfg(feature = "replay")]
     fn submit_replay_download(&mut self, cmd_tx: &ServiceCommandSender) {
         if self.replay_downloader.ninja_stream {
+            if self.replay_downloader.stream_stage == StreamReplayStage::Session {
+                if let Err(message) = self
+                    .ninjatrader_stream_window()
+                    .and_then(|_| self.ninjatrader_stream_speed().map(|_| ()))
+                {
+                    self.replay_downloader.phase = ReplayDownloadPhase::Failed;
+                    self.replay_downloader.phase_message = message;
+                    return;
+                }
+                self.replay_downloader.stream_stage = StreamReplayStage::Market;
+                self.replay_downloader.phase = ReplayDownloadPhase::Ready;
+                self.replay_downloader.phase_message =
+                    "Session configured. Choose the instrument and bars; the strategy is configured next and the clock stays paused until it is armed."
+                        .to_string();
+                self.focus = Focus::ReplayDownloadInstrument;
+                self.status = self.replay_downloader.phase_message.clone();
+                return;
+            }
             self.submit_ninjatrader_stream(cmd_tx);
             return;
         }
@@ -613,38 +653,23 @@ impl App {
     }
 
     #[cfg(feature = "replay")]
-    fn submit_ninjatrader_stream(&mut self, cmd_tx: &ServiceCommandSender) {
-        let Some(contract) = self.replay_downloader.exact_contract.clone() else {
-            self.replay_downloader.phase = ReplayDownloadPhase::Failed;
-            self.replay_downloader.phase_message =
-                "Search for and select an exact contract before starting Stream Replay."
-                    .to_string();
-            return;
-        };
-        let start_date = match chrono::NaiveDate::parse_from_str(
-            self.replay_downloader.start_date.trim(),
-            "%Y-%m-%d",
-        ) {
-            Ok(value) => value,
-            Err(_) => {
-                self.replay_downloader.phase = ReplayDownloadPhase::Failed;
-                self.replay_downloader.phase_message =
-                    "Start date must use YYYY-MM-DD (UTC).".to_string();
-                return;
-            }
-        };
-        let start_time = match chrono::NaiveTime::parse_from_str(
+    fn ninjatrader_stream_window(
+        &self,
+    ) -> Result<
+        (
+            chrono::DateTime<chrono::Utc>,
+            Option<chrono::DateTime<chrono::Utc>>,
+        ),
+        String,
+    > {
+        let start_date =
+            chrono::NaiveDate::parse_from_str(self.replay_downloader.start_date.trim(), "%Y-%m-%d")
+                .map_err(|_| "Start date must use YYYY-MM-DD (UTC).".to_string())?;
+        let start_time = chrono::NaiveTime::parse_from_str(
             self.replay_downloader.start_time_utc.trim(),
             "%H:%M",
-        ) {
-            Ok(value) => value,
-            Err(_) => {
-                self.replay_downloader.phase = ReplayDownloadPhase::Failed;
-                self.replay_downloader.phase_message =
-                    "Start time must use 24-hour HH:MM (UTC).".to_string();
-                return;
-            }
-        };
+        )
+        .map_err(|_| "Start time must use 24-hour HH:MM (UTC).".to_string())?;
         let start = chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(
             start_date.and_time(start_time),
             chrono::Utc,
@@ -654,43 +679,60 @@ impl App {
         let end = if end_date_text.is_empty() && end_time_text.is_empty() {
             None
         } else if end_date_text.is_empty() || end_time_text.is_empty() {
-            self.replay_downloader.phase = ReplayDownloadPhase::Failed;
-            self.replay_downloader.phase_message = "Set both end fields for a timed Replay end, or leave both blank to stream until Stop.".to_string();
-            return;
+            return Err(
+                "Set both end fields for a timed Replay end, or leave both blank to stream until Stop."
+                    .to_string(),
+            );
         } else {
-            let end_date = match chrono::NaiveDate::parse_from_str(end_date_text, "%Y-%m-%d") {
-                Ok(value) => value,
-                Err(_) => {
-                    self.replay_downloader.phase = ReplayDownloadPhase::Failed;
-                    self.replay_downloader.phase_message = "Optional end date must use YYYY-MM-DD (UTC); set both end fields or leave both blank.".to_string();
-                    return;
-                }
-            };
-            let end_time = match chrono::NaiveTime::parse_from_str(end_time_text, "%H:%M") {
-                Ok(value) => value,
-                Err(_) => {
-                    self.replay_downloader.phase = ReplayDownloadPhase::Failed;
-                    self.replay_downloader.phase_message = "Optional end time must use 24-hour HH:MM (UTC); set both end fields or leave both blank.".to_string();
-                    return;
-                }
-            };
+            let end_date = chrono::NaiveDate::parse_from_str(end_date_text, "%Y-%m-%d")
+                .map_err(|_| {
+                    "Optional end date must use YYYY-MM-DD (UTC); set both end fields or leave both blank."
+                        .to_string()
+                })?;
+            let end_time = chrono::NaiveTime::parse_from_str(end_time_text, "%H:%M")
+                .map_err(|_| {
+                    "Optional end time must use 24-hour HH:MM (UTC); set both end fields or leave both blank."
+                        .to_string()
+                })?;
             let end = chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(
                 end_date.and_time(end_time),
                 chrono::Utc,
             );
             if end <= start {
-                self.replay_downloader.phase = ReplayDownloadPhase::Failed;
-                self.replay_downloader.phase_message =
-                    "Optional end time must be after the start (exclusive).".to_string();
-                return;
+                return Err("Optional end time must be after the start (exclusive).".to_string());
             }
             Some(end)
+        };
+        Ok((start, end))
+    }
+
+    #[cfg(feature = "replay")]
+    fn ninjatrader_stream_speed(&self) -> Result<NinjaTraderReplaySpeed, String> {
+        NinjaTraderReplaySpeed::new(self.replay_downloader.replay_speed_percent)
+    }
+
+    #[cfg(feature = "replay")]
+    fn submit_ninjatrader_stream(&mut self, cmd_tx: &ServiceCommandSender) {
+        let Some(contract) = self.replay_downloader.exact_contract.clone() else {
+            self.replay_downloader.phase = ReplayDownloadPhase::Failed;
+            self.replay_downloader.phase_message =
+                "Search for and select an exact contract before starting Stream Replay."
+                    .to_string();
+            return;
+        };
+        let (start, end) = match self.ninjatrader_stream_window() {
+            Ok(window) => window,
+            Err(message) => {
+                self.replay_downloader.phase = ReplayDownloadPhase::Failed;
+                self.replay_downloader.phase_message = message;
+                return;
+            }
         };
         let config = self.current_config();
         let mut config = config;
         config.broker = self.replay_downloader.provider;
         config.env = self.replay_downloader.env;
-        let speed = match NinjaTraderReplaySpeed::new(self.replay_downloader.replay_speed_percent) {
+        let speed = match self.ninjatrader_stream_speed() {
             Ok(speed) => speed,
             Err(message) => {
                 self.replay_downloader.phase = ReplayDownloadPhase::Failed;

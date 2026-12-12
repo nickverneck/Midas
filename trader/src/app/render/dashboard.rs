@@ -144,6 +144,9 @@ impl App {
             self.push_log(format!("INFO: {}", self.status));
             return;
         }
+        // Reflect the requested speed immediately; the provider clock event
+        // that confirms it may not arrive while the clock is paused at 0%.
+        self.hosted_replay_speed = Some(speed);
         let _ = cmd_tx.send(ServiceCommand::SetNinjaTraderReplaySpeed { speed });
     }
 

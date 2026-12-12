@@ -259,9 +259,8 @@ async fn hosted_replay_worker_inner(
     send_authorize(&mut write, 1, &tokens.access_token).await?;
     wait_response(&mut read, 1, "authorize NinjaTrader Replay WebSocket").await?;
 
-    let start_timestamp = options
-        .start
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let mut effective_start = options.start;
+    let mut start_timestamp = effective_start.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     send_replay_request(
         &mut write,
         "replay/checkreplaysession",
@@ -275,14 +274,37 @@ async fn hosted_replay_worker_inner(
         .pointer("/d/checkStatus")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    if !matches!(
-        check_status.to_ascii_lowercase().as_str(),
-        "ok" | "eligible"
-    ) {
-        bail!(
+    match check_status.to_ascii_lowercase().as_str() {
+        "ok" | "eligible" => {}
+        // The provider snaps the requested start into the entitled window and
+        // returns the adjusted timestamp. Use it for initializeclock so the
+        // clock and the quote window agree with what was actually admitted.
+        "starttimestampadjusted" => {
+            let adjusted = entitlement
+                .pointer("/d/startTimestamp")
+                .and_then(Value::as_str)
+                .context(
+                    "NinjaTrader adjusted the Replay start but did not return the adjusted timestamp",
+                )?;
+            effective_start = chrono::DateTime::parse_from_rfc3339(adjusted)
+                .context("parse the adjusted NinjaTrader Replay start timestamp")?
+                .with_timezone(&chrono::Utc);
+            start_timestamp = adjusted.to_string();
+            let _ = internal_tx.send(InternalEvent::UserSocketStatus(format!(
+                "NinjaTrader adjusted the Replay start to {adjusted} within the entitled window."
+            )));
+        }
+        _ => bail!(
             "NinjaTrader Market Replay entitlement unavailable for {}",
             options.start
-        );
+        ),
+    }
+    let effective_end = options.end.filter(|end| *end > effective_start);
+    if options.end.is_some() && effective_end.is_none() {
+        let _ = internal_tx.send(InternalEvent::UserSocketStatus(format!(
+            "The requested Replay end {} is not after the adjusted start {effective_start}; streaming without an end.",
+            options.end.expect("end is some")
+        )));
     }
 
     send_replay_request(
@@ -350,7 +372,7 @@ async fn hosted_replay_worker_inner(
         .send(InternalEvent::UserSocketStatus(format!(
             "Waiting for Replay quotes for {}; stream subscribed from {}; clock paused at 0%. Choose and arm an execution strategy to advance it (configured speed: {}%).",
             options.contract.name,
-            options.start.to_rfc3339(),
+            effective_start.to_rfc3339(),
             options.speed.percent()
         )))
         .map_err(|error| anyhow::anyhow!("replay status delivery failed: {error:?}"))?;
@@ -361,7 +383,7 @@ async fn hosted_replay_worker_inner(
     let mut series = LiveSeries::new();
     let mut live_bars = 0usize;
     let mut latest_clock_ns = None;
-    let end_ns = options.end.and_then(|end| end.timestamp_nanos_opt());
+    let end_ns = effective_end.and_then(|end| end.timestamp_nanos_opt());
     let mut sync_id = Some(5_u64);
     let mut startup_completed = false;
     let mut message_id = 5_u64;
@@ -479,7 +501,7 @@ async fn hosted_replay_worker_inner(
                             unsubscribe_quote(&mut write, options.contract.id).await;
                             return Ok(HostedReplayExit::Ended(format!(
                                 "reached optional end time {}",
-                                options.end.expect("end_ns implies end").to_rfc3339()
+                                effective_end.expect("end_ns implies end").to_rfc3339()
                             )));
                         }
                     }
@@ -529,8 +551,8 @@ async fn hosted_replay_worker_inner(
                     if let Some(mut quote_ticks) = parse_hosted_quote_ticks(
                         &item,
                         options.contract.id,
-                        options.start,
-                        options.end,
+                        effective_start,
+                        effective_end,
                         &mut quote_state,
                         &mut diagnostics,
                     )? {

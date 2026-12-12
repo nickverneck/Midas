@@ -334,7 +334,6 @@ impl App {
         self.session_mode = EngineCreateMode::LiveReplay;
         self.session_kind = SessionKind::NinjaTraderReplay;
         self.screen = Screen::Replay;
-        self.replay_view = ReplayView::Library;
         self.open_ninjatrader_stream_setup();
     }
 
@@ -491,11 +490,12 @@ impl App {
                             // A cached replay engine is intentionally idle
                             // while its next run is being configured.
                         } else if self.session_mode == EngineCreateMode::LiveReplay {
-                            self.focus = Focus::ReplayDownloadInstrument;
+                            self.replay_downloader.stream_stage = StreamReplayStage::Session;
+                            self.focus = Focus::ReplayDownloadStart;
                             self.replay_view = ReplayView::StreamSetup;
                             self.replay_downloader.phase = ReplayDownloadPhase::Ready;
                             self.replay_downloader.phase_message =
-                                "No active Replay stream. Configure and start one when ready."
+                                "No active Replay stream. Configure the session, then choose instrument and bars."
                                     .to_string();
                         } else {
                             self.focus = Focus::ReplayInstrumentQuery;

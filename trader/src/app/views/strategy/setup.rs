@@ -754,6 +754,17 @@ impl App {
             Line::from(format!("Runtime: {}", self.strategy_runtime_summary())),
             Line::from(format!("Readiness: {}", readiness.status.label())),
         ];
+        if self.session_kind.is_ninjatrader_replay() && self.hosted_replay_stream_connected {
+            let speed = self
+                .hosted_replay_speed
+                .map(NinjaTraderReplaySpeed::percent)
+                .unwrap_or(0);
+            lines.push(Line::from(if speed == 0 {
+                "Replay clock: paused while the strategy is configured."
+            } else {
+                "Replay clock: running; it pauses when this screen opens."
+            }));
+        }
 
         let blocker_prefix = match readiness.status {
             StrategyReadinessStatus::NeedsAttention => "Needs attention",

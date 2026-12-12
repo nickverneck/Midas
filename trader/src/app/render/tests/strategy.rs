@@ -690,7 +690,11 @@ fn ninjatrader_strategy_setup_explains_pre_stream_readiness_and_returns_to_setup
 
     assert_eq!(app.screen, Screen::Replay);
     assert_eq!(app.replay_view, ReplayView::StreamSetup);
-    assert_eq!(app.focus, Focus::ReplayDownloadInstrument);
+    assert_eq!(app.focus, Focus::ReplayDownloadStart);
+    assert_eq!(
+        app.replay_downloader.stream_stage,
+        StreamReplayStage::Session
+    );
     assert!(cmd_rx.try_recv().is_err(), "pre-stream setup must not arm");
 }
 

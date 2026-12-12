@@ -516,6 +516,50 @@ impl App {
         Some(previous)
     }
 
+    /// Pause the hosted Replay clock before the strategy is edited or
+    /// disarmed. Bars must not keep arriving while parameters change, or a
+    /// single test would silently mix two configurations. The speed that was
+    /// running is remembered so arming can resume it.
+    #[cfg(feature = "replay")]
+    pub(in crate::app) fn pause_hosted_replay_clock(
+        &mut self,
+        cmd_tx: &ServiceCommandSender,
+        reason: &str,
+    ) {
+        if !self.session_kind.is_ninjatrader_replay() || !self.hosted_replay_stream_connected {
+            return;
+        }
+        let current = self
+            .hosted_replay_speed
+            .map(NinjaTraderReplaySpeed::percent)
+            .unwrap_or(0);
+        if current == 0 {
+            return;
+        }
+        if let Ok(speed) = NinjaTraderReplaySpeed::new(current) {
+            self.ninja_replay_resume_speed = Some(speed);
+        }
+        if let Ok(paused) = NinjaTraderReplaySpeed::new(0) {
+            self.hosted_replay_speed = Some(paused);
+            let _ = cmd_tx.send(ServiceCommand::SetNinjaTraderReplaySpeed { speed: paused });
+        }
+        self.status = format!(
+            "Replay clock paused ({reason}). Arm the strategy again to resume at {}%.",
+            self.ninja_replay_resume_speed
+                .map(NinjaTraderReplaySpeed::percent)
+                .unwrap_or(0)
+        );
+        self.push_log(self.status.clone());
+    }
+
+    #[cfg(not(feature = "replay"))]
+    pub(in crate::app) fn pause_hosted_replay_clock(
+        &mut self,
+        _cmd_tx: &ServiceCommandSender,
+        _reason: &str,
+    ) {
+    }
+
     pub(in crate::app) fn manual_disarm_native_strategy(&mut self, cmd_tx: &ServiceCommandSender) {
         if !self.capabilities.automated_orders {
             return;

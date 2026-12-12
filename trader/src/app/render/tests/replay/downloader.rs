@@ -13,10 +13,16 @@ fn hosted_stream_setup_at_80_by_24_shows_scroll_cue_and_start_when_focused() {
         .expect("draw compact hosted Replay setup");
     let rows = rendered_terminal_rows(&terminal, 80);
     let initial = rows.join("\n");
-    assert!(initial.contains("Hosted Replay Setup"), "{initial}");
+    assert!(initial.contains("Hosted Replay · Step 1/2"), "{initial}");
     assert!(
         initial.contains("More settings + Start below; Tab scrolls"),
         "{initial}"
+    );
+    assert!(initial.contains("Start date UTC:"), "{initial}");
+    assert!(initial.contains("Initial balance (USD):"), "{initial}");
+    assert!(
+        !initial.contains("Instrument query:"),
+        "instrument search must not appear on the replay session step: {initial}"
     );
 
     app.focus = Focus::ReplayDownloadSubmit;
@@ -25,8 +31,83 @@ fn hosted_stream_setup_at_80_by_24_shows_scroll_cue_and_start_when_focused() {
         .expect("draw scrolled hosted Replay setup");
     let scrolled = rendered_terminal_rows(&terminal, 80).join("\n");
     assert!(
-        scrolled.contains("[Enter] Start stream (paused)"),
+        scrolled.contains("[Enter] Continue: choose instrument"),
         "{scrolled}"
+    );
+}
+
+#[cfg(feature = "replay")]
+#[test]
+fn live_replay_opens_on_session_step_with_ninjatrader_field_order() {
+    let mut app = App::new(AppConfig::default());
+    app.screen = Screen::Replay;
+    app.open_ninjatrader_stream_setup();
+
+    assert_eq!(app.replay_view, ReplayView::StreamSetup);
+    assert_eq!(
+        app.replay_downloader.stream_stage,
+        StreamReplayStage::Session
+    );
+    assert_eq!(app.focus, Focus::ReplayDownloadStart);
+    let order = app.replay_focus_order();
+    let position = |focus: Focus| order.iter().position(|entry| *entry == focus).unwrap();
+    assert!(position(Focus::ReplayDownloadStart) < position(Focus::ReplayDownloadStartTime));
+    assert!(position(Focus::ReplayDownloadStartTime) < position(Focus::ReplayDownloadSpeed));
+    assert!(position(Focus::ReplayDownloadSpeed) < position(Focus::ReplayInitialCapital));
+    assert!(position(Focus::ReplayInitialCapital) < position(Focus::ReplayDownloadEnd));
+    assert!(position(Focus::ReplayDownloadEnd) < position(Focus::ReplayDownloadEndTime));
+    assert!(position(Focus::ReplayDownloadEndTime) < position(Focus::ReplayDownloadSubmit));
+}
+
+#[cfg(feature = "replay")]
+#[test]
+fn live_replay_session_advances_to_instrument_and_backtab_returns() {
+    let mut app = App::new(AppConfig::default());
+    app.screen = Screen::Replay;
+    app.open_ninjatrader_stream_setup();
+    app.focus = Focus::ReplayDownloadSubmit;
+    let (cmd_tx, _cmd_rx) = unbounded_channel();
+
+    app.handle_replay_key(key(KeyCode::Enter), &cmd_tx);
+    assert_eq!(
+        app.replay_downloader.stream_stage,
+        StreamReplayStage::Market
+    );
+    assert_eq!(app.focus, Focus::ReplayDownloadInstrument);
+
+    app.handle_replay_key(key(KeyCode::BackTab), &cmd_tx);
+    assert_eq!(
+        app.replay_downloader.stream_stage,
+        StreamReplayStage::Session
+    );
+    assert_eq!(app.focus, Focus::ReplayDownloadStart);
+}
+
+#[cfg(feature = "replay")]
+#[test]
+fn live_replay_market_submit_starts_paused_and_remembers_resume_speed() {
+    let mut app = App::new(AppConfig::default());
+    app.screen = Screen::Replay;
+    app.open_ninjatrader_stream_setup();
+    app.replay_downloader.replay_speed_percent = 200;
+    app.focus = Focus::ReplayDownloadSubmit;
+    let (cmd_tx, mut cmd_rx) = unbounded_channel();
+    app.handle_replay_key(key(KeyCode::Enter), &cmd_tx);
+
+    app.replay_downloader.exact_contract = Some(contract(3_267_314, "ESZ6"));
+    app.replay_downloader.instrument_query = "ESZ6".to_string();
+    app.focus = Focus::ReplayDownloadSubmit;
+    app.handle_replay_key(key(KeyCode::Enter), &cmd_tx);
+
+    match cmd_rx.try_recv().expect("paused stream command") {
+        ServiceCommand::EnterNinjaTraderReplay { speed, .. } => {
+            assert_eq!(speed.percent(), 0, "the stream must start paused");
+        }
+        _ => panic!("expected NinjaTrader Replay command"),
+    }
+    assert_eq!(
+        app.ninja_replay_resume_speed.map(|speed| speed.percent()),
+        Some(200)
     );
 }
 
@@ -36,6 +117,13 @@ fn direct_stream_setup_names_hosted_account_and_strategy_choice_controls() {
     let mut app = App::new(AppConfig::default());
     app.screen = Screen::Replay;
     app.open_ninjatrader_stream_setup();
+    app.focus = Focus::ReplayDownloadSubmit;
+    let (cmd_tx, _cmd_rx) = unbounded_channel();
+    app.handle_replay_key(key(KeyCode::Enter), &cmd_tx);
+    assert_eq!(
+        app.replay_downloader.stream_stage,
+        StreamReplayStage::Market
+    );
     app.focus = Focus::ReplayDownloadInstrument;
 
     let backend = TestBackend::new(140, 44);
@@ -50,11 +138,11 @@ fn direct_stream_setup_names_hosted_account_and_strategy_choice_controls() {
     assert!(rendered.contains("Strategy orders/fills: hosted NinjaTrader Replay account"));
     assert!(rendered.contains("Authentication: NinjaTrader browser token"));
     assert!(
-        rendered.contains("Strategy: Native Rust / HMA Angle (arm later via dashboard F3)"),
+        rendered.contains("Strategy: Native Rust / HMA Angle (configured next on F3)"),
         "{rendered}"
     );
-    assert!(rendered.contains("Stream starts paused; choose and arm with F3 on dashboard."));
-    assert!(rendered.contains("[Enter] Start direct stream (starts paused)"));
+    assert!(rendered.contains("Clock starts paused; arming the strategy begins playback"));
+    assert!(rendered.contains("[Enter] Start paused replay stream"));
     assert!(!rendered.contains("Continue explicitly arms"));
     assert!(rendered.contains("Tab/↑↓ move"));
     assert!(!rendered.contains("Provider: Tradovate"));
@@ -115,6 +203,16 @@ fn live_stream_allows_both_end_fields_blank_as_open_ended() {
     app.focus = Focus::ReplayDownloadSubmit;
     let (cmd_tx, mut cmd_rx) = unbounded_channel();
 
+    // Step 1 only stages the session; no replay command is sent yet.
+    app.handle_replay_key(key(KeyCode::Enter), &cmd_tx);
+    assert_eq!(
+        app.replay_downloader.stream_stage,
+        StreamReplayStage::Market
+    );
+    assert!(cmd_rx.try_recv().is_err());
+
+    // Step 2 opens the paused stream once the exact contract is set.
+    app.focus = Focus::ReplayDownloadSubmit;
     app.handle_replay_key(key(KeyCode::Enter), &cmd_tx);
 
     match cmd_rx.try_recv().expect("open-ended stream command") {

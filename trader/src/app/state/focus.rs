@@ -271,6 +271,28 @@ impl App {
 
     pub(in crate::app) fn replay_focus_order(&self) -> Vec<Focus> {
         #[cfg(feature = "replay")]
+        if self.replay_downloader.ninja_stream {
+            return match self.replay_downloader.stream_stage {
+                StreamReplayStage::Session => vec![
+                    Focus::ReplayDownloadStart,
+                    Focus::ReplayDownloadStartTime,
+                    Focus::ReplayDownloadSpeed,
+                    Focus::ReplayInitialCapital,
+                    Focus::ReplayDownloadEnd,
+                    Focus::ReplayDownloadEndTime,
+                    Focus::ReplayDownloadSubmit,
+                ],
+                StreamReplayStage::Market => vec![
+                    Focus::ReplayDownloadInstrument,
+                    Focus::ReplayDownloadContract,
+                    Focus::ReplayDownloadBarType,
+                    Focus::ReplayDownloadBarValue,
+                    Focus::ReplayDownloadCandleMode,
+                    Focus::ReplayDownloadSubmit,
+                ],
+            };
+        }
+        #[cfg(feature = "replay")]
         if matches!(
             self.replay_view,
             ReplayView::Downloader | ReplayView::StreamSetup

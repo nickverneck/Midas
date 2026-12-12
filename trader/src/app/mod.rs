@@ -346,6 +346,17 @@ enum ReplayDownloadWorkflow {
     Extend,
 }
 
+/// The hosted Replay flow mirrors NinjaTrader Market Replay: configure the
+/// replay session first, then choose the instrument and bars before the
+/// paused stream is opened.
+#[cfg(feature = "replay")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum StreamReplayStage {
+    #[default]
+    Session,
+    Market,
+}
+
 #[cfg(feature = "replay")]
 #[derive(Debug, Clone)]
 struct ReplayDownloaderState {
@@ -366,6 +377,7 @@ struct ReplayDownloaderState {
     source_kind: Option<ReplayCacheSourceKind>,
     hosted_market_replay: bool,
     ninja_stream: bool,
+    stream_stage: StreamReplayStage,
     replay_speed_percent: u16,
     bar_type: BarType,
     candle_mode: CandleMode,
@@ -406,6 +418,7 @@ impl ReplayDownloaderState {
             source_kind: Some(ReplayCacheSourceKind::ServerBars),
             hosted_market_replay: false,
             ninja_stream: false,
+            stream_stage: StreamReplayStage::Session,
             replay_speed_percent: 400,
             bar_type: BarType::default(),
             candle_mode: config.candle_mode,
