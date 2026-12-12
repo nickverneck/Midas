@@ -45,5 +45,10 @@ config/supervised.*.yaml
 .auth/
 *.bin
 *.csv
+!docs/market-mirroring-results.csv
+!docs/economic-objective-results.csv
+!docs/economic-regime-expectancy.csv
+!docs/economic-walk-forward-results.csv
+!docs/economic-tick-protection-results.csv
 ninjatrader-tui/market replay/ES 06-26.Last.txt
 trader/market replay/ES 06-26.Last.txt
