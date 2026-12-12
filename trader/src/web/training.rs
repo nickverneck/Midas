@@ -393,7 +393,11 @@ impl SymlinkPolicy {
 
     fn is_trusted(&self, root: &FsPath, path: &FsPath) -> bool {
         path.starts_with(root)
-            || (self.allow && self.trusted_roots.iter().any(|trusted| path.starts_with(trusted)))
+            || (self.allow
+                && self
+                    .trusted_roots
+                    .iter()
+                    .any(|trusted| path.starts_with(trusted)))
     }
 }
 
@@ -3688,9 +3692,7 @@ mod symlink_policy_tests {
             trusted_roots: vec![external],
         };
         assert!(ensure_managed_dir_with(&root, ".run/jobs", false, &policy).is_err());
-        assert!(
-            no_symlink_components_with(&root, &root.join(".run/jobs"), &policy).is_err()
-        );
+        assert!(no_symlink_components_with(&root, &root.join(".run/jobs"), &policy).is_err());
     }
 
     #[test]
@@ -3737,8 +3739,6 @@ mod symlink_policy_tests {
             trusted_roots: vec![trusted],
         };
         assert!(ensure_managed_dir_with(&root, ".run/jobs", false, &policy).is_err());
-        assert!(
-            no_symlink_components_with(&root, &root.join(".run/jobs"), &policy).is_err()
-        );
+        assert!(no_symlink_components_with(&root, &root.join(".run/jobs"), &policy).is_err());
     }
 }
