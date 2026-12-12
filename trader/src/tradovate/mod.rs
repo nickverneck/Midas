@@ -74,6 +74,8 @@ pub use self::service::service_loop;
 #[cfg(feature = "replay")]
 pub use browser_har::{BrowserHarImportOptions, import_browser_har};
 #[cfg(feature = "replay")]
+pub(crate) use download::parse_raw_tick_packet;
+#[cfg(feature = "replay")]
 pub use download::{
     TradovateChunkedRawTickCacheRequest, TradovateChunkedRawTickPhase,
     TradovateChunkedRawTickProgress, TradovateRawTickDownloadRequest,

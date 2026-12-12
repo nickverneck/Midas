@@ -332,10 +332,12 @@ impl App {
             Focus::ReplayDownloadBarType => match key.code {
                 KeyCode::Left => {
                     self.replay_downloader.bar_type =
-                        self.replay_downloader.bar_type.previous_kind()
+                        self.replay_downloader.bar_type.previous_kind();
+                    self.normalize_stream_candle_mode();
                 }
                 KeyCode::Right => {
-                    self.replay_downloader.bar_type = self.replay_downloader.bar_type.next_kind()
+                    self.replay_downloader.bar_type = self.replay_downloader.bar_type.next_kind();
+                    self.normalize_stream_candle_mode();
                 }
                 KeyCode::Up => self.focus = self.prev_replay_focus(),
                 KeyCode::Down | KeyCode::Enter => self.focus = self.next_replay_focus(),
@@ -742,6 +744,8 @@ impl App {
         };
         let start_paused = NinjaTraderReplaySpeed::new(0).expect("0 is a supported Replay speed");
         self.ninja_replay_resume_speed = Some(speed);
+        let bar_type = self.replay_downloader.bar_type;
+        let candle_mode = bar_type.effective_candle_mode(self.replay_downloader.candle_mode);
         let _ = cmd_tx.send(ServiceCommand::EnterNinjaTraderReplay {
             config,
             contract,
@@ -749,8 +753,8 @@ impl App {
             end,
             speed: start_paused,
             initial_balance: self.base_config.replay_initial_capital,
-            bar_type: self.replay_downloader.bar_type,
-            candle_mode: self.replay_downloader.candle_mode,
+            bar_type,
+            candle_mode,
         });
         self.replay_downloader.phase = ReplayDownloadPhase::Authenticating;
         self.replay_downloader.phase_message = format!(
@@ -759,6 +763,16 @@ impl App {
             speed.percent()
         );
         self.status = self.replay_downloader.phase_message.clone();
+    }
+
+    #[cfg(feature = "replay")]
+    fn normalize_stream_candle_mode(&mut self) {
+        if self.replay_downloader.ninja_stream {
+            self.replay_downloader.candle_mode = self
+                .replay_downloader
+                .bar_type
+                .effective_candle_mode(self.replay_downloader.candle_mode);
+        }
     }
 
     #[cfg(feature = "replay")]

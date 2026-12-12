@@ -25,3 +25,5 @@ pub(super) use replay_jobs::{
     begin_replay_cache_commit, cancel_replay_operation, reap_finished_replay_download,
     replace_replay_lookup,
 };
+#[cfg(test)]
+pub(super) use strategy::validate_hosted_replay_arm_readiness;

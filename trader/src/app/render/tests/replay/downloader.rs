@@ -190,6 +190,63 @@ fn live_stream_contract_inspection_preserves_user_dates_and_open_end() {
 
 #[cfg(feature = "replay")]
 #[test]
+fn live_stream_range_forces_standard_candles_and_hides_candle_focus() {
+    let mut config = AppConfig::default();
+    config.candle_mode = CandleMode::HeikinAshi;
+    let mut app = App::new(config);
+    app.screen = Screen::Replay;
+    app.open_ninjatrader_stream_setup();
+    app.focus = Focus::ReplayDownloadSubmit;
+    let (cmd_tx, _cmd_rx) = unbounded_channel();
+    app.handle_replay_key(key(KeyCode::Enter), &cmd_tx);
+    app.focus = Focus::ReplayDownloadBarType;
+
+    for _ in 0..4 {
+        app.handle_replay_key(key(KeyCode::Right), &cmd_tx);
+    }
+
+    assert_eq!(app.replay_downloader.bar_type.kind(), BarKind::Range);
+    assert_eq!(app.replay_downloader.candle_mode, CandleMode::Standard);
+    assert!(
+        !app.replay_focus_order()
+            .contains(&Focus::ReplayDownloadCandleMode)
+    );
+}
+
+#[cfg(feature = "replay")]
+#[test]
+fn live_stream_contract_inspection_moves_focus_to_bar_type_not_instrument_search() {
+    let mut app = App::new(AppConfig::default());
+    app.screen = Screen::Replay;
+    app.open_ninjatrader_stream_setup();
+    app.focus = Focus::ReplayDownloadSubmit;
+    let (cmd_tx, _cmd_rx) = unbounded_channel();
+    app.handle_replay_key(key(KeyCode::Enter), &cmd_tx);
+    assert_eq!(
+        app.replay_downloader.stream_stage,
+        StreamReplayStage::Market
+    );
+
+    app.replay_downloader.contract_results = vec![contract(3_267_314, "ESZ6")];
+    app.focus = Focus::ReplayDownloadContract;
+    let operation_id = app.replay_downloader.begin_operation();
+    app.handle_service_event(
+        ServiceEvent::ReplayDownloadContractInspected {
+            operation_id,
+            contract: contract(3_267_314, "ESZ6"),
+            suggested_start_date: None,
+            suggested_end_date: None,
+            suggestion_basis: None,
+        },
+        &cmd_tx,
+    );
+
+    assert_eq!(app.focus, Focus::ReplayDownloadBarType);
+    assert_eq!(app.next_replay_focus(), Focus::ReplayDownloadBarValue);
+}
+
+#[cfg(feature = "replay")]
+#[test]
 fn live_stream_allows_both_end_fields_blank_as_open_ended() {
     let mut app = App::new(AppConfig::default());
     app.screen = Screen::Replay;

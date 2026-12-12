@@ -154,7 +154,7 @@ pub(super) fn historical_raw_tick_timestamp_bounds(
     ))
 }
 
-pub(super) fn parse_raw_tick_packet(
+pub(crate) fn parse_raw_tick_packet(
     chart: &Value,
     start_ns: i64,
     end_ns: i64,

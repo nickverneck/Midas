@@ -61,12 +61,14 @@ fn hosted_replay_wait_status_is_concise_while_saved_logs_keep_feed_diagnostics()
     app.strategy_runtime.armed = true;
     app.market.contract_name = Some("ESZ6".to_string());
 
-    let detailed_status = "Waiting for Replay quotes for ESZ6; feed diagnostics: array frames=434, clock events=41, md items=0, quote rows=0, market updates=0, closed bars=0";
+    let detailed_status = "Waiting for Replay chart bars for ESZ6; chart history requested before 2026-12-07T09:30:00+00:00; feed diagnostics: array frames=434, clock events=41, md items=0, quote rows=0, market updates=0, closed bars=0";
     app.handle_service_event(ServiceEvent::Status(detailed_status.to_string()), &cmd_tx);
 
     let lines = rendered_text(app.dashboard_summary_lines()).join("\n");
     assert!(
-        lines.contains("Status: Waiting for Replay quotes for ESZ6; provider clock is advancing."),
+        lines.contains(
+            "Status: Waiting for Replay chart bars for ESZ6; provider clock is advancing."
+        ),
         "{lines}"
     );
     assert!(!lines.contains("array frames="), "{lines}");
@@ -532,7 +534,7 @@ fn empty_hosted_replay_chart_waits_for_quotes_when_contract_is_selected() {
         .expect("render hosted Replay chart");
     let text = rendered_terminal_rows(&terminal, 66).join("\n");
 
-    assert!(text.contains("Waiting for Replay quotes."), "{text}");
+    assert!(text.contains("Waiting for Replay chart bars."), "{text}");
     assert!(!text.contains("Select a contract"), "{text}");
 }
 

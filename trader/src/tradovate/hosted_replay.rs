@@ -8,6 +8,7 @@ type ReplayRead = futures_util::stream::SplitStream<ReplaySocket>;
 type ReplayWrite = futures_util::stream::SplitSink<ReplaySocket, Message>;
 
 const HOSTED_REPLAY_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const HOSTED_REPLAY_HISTORY_TIMEOUT: Duration = Duration::from_secs(45);
 // Startup consists of several individually bounded provider requests. Keep
 // the overall guard longer than those per-request deadlines so it cannot
 // mask which handshake stage actually timed out.
@@ -29,10 +30,17 @@ pub(crate) struct HostedReplayOptions {
 pub(crate) struct HostedReplayStarted {
     pub(crate) accounts: Vec<AccountInfo>,
     pub(crate) market_specs: MarketSpecs,
+    pub(crate) warmup: MarketUpdate,
     pub(crate) request_tx: UserSocketCommandSender,
     pub(crate) task: JoinHandle<()>,
     pub(crate) stop_tx: tokio::sync::watch::Sender<bool>,
+    pub(crate) ready_tx: oneshot::Sender<()>,
     pub(crate) tokens: TokenBundle,
+}
+
+struct HostedReplayStartup {
+    accounts: Vec<AccountInfo>,
+    warmup: MarketUpdate,
 }
 
 /// Initialize and join a hosted replay session. The worker performs all
@@ -76,12 +84,13 @@ pub(crate) async fn start_hosted_replay(
 
     let (request_tx, request_rx) = user_socket_command_channel();
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    let (startup_tx, startup_rx) = oneshot::channel::<Result<Vec<AccountInfo>, String>>();
+    let (startup_tx, startup_rx) = oneshot::channel::<Result<HostedReplayStartup, String>>();
+    let (ready_tx, ready_rx) = oneshot::channel();
     let task_tokens = tokens.clone();
     let task_internal_tx = internal_tx.clone();
     let task_market_specs = market_specs;
     let generation = options.generation;
-    let task = tokio::spawn(async move {
+    let mut task = tokio::spawn(async move {
         hosted_replay_worker(
             replay_ws_url,
             task_tokens,
@@ -90,6 +99,7 @@ pub(crate) async fn start_hosted_replay(
             request_rx,
             stop_rx,
             startup_tx,
+            ready_rx,
             task_internal_tx,
             generation,
             task_market_specs,
@@ -97,8 +107,8 @@ pub(crate) async fn start_hosted_replay(
         .await;
     });
 
-    let accounts = match time::timeout(HOSTED_REPLAY_STARTUP_TIMEOUT, startup_rx).await {
-        Ok(Ok(Ok(accounts))) => accounts,
+    let startup = match time::timeout(HOSTED_REPLAY_STARTUP_TIMEOUT, startup_rx).await {
+        Ok(Ok(Ok(startup))) => startup,
         Ok(Ok(Err(message))) => {
             let _ = stop_tx.send(true);
             let _ = task.await;
@@ -111,18 +121,25 @@ pub(crate) async fn start_hosted_replay(
         }
         Err(_) => {
             let _ = stop_tx.send(true);
-            task.abort();
+            if time::timeout(Duration::from_secs(5), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+            }
             let _ = task.await;
             bail!("timed out waiting for the NinjaTrader Replay session account sync");
         }
     };
 
     Ok(HostedReplayStarted {
-        accounts,
+        accounts: startup.accounts,
         market_specs,
+        warmup: startup.warmup,
         request_tx,
         task,
         stop_tx,
+        ready_tx,
         tokens,
     })
 }
@@ -156,7 +173,8 @@ async fn hosted_replay_worker(
     options: HostedReplayOptions,
     mut request_rx: UserSocketCommandReceiver,
     mut stop_rx: tokio::sync::watch::Receiver<bool>,
-    startup_tx: oneshot::Sender<Result<Vec<AccountInfo>, String>>,
+    startup_tx: oneshot::Sender<Result<HostedReplayStartup, String>>,
+    ready_rx: oneshot::Receiver<()>,
     internal_tx: InternalEventSender,
     generation: u64,
     market_specs: MarketSpecs,
@@ -170,6 +188,7 @@ async fn hosted_replay_worker(
         &mut request_rx,
         &mut stop_rx,
         &mut startup_tx,
+        ready_rx,
         &internal_tx,
         generation,
         market_specs,
@@ -177,12 +196,24 @@ async fn hosted_replay_worker(
     .await;
 
     match result {
-        Ok(HostedReplayExit::Stopped) => {}
+        Ok(HostedReplayExit::Stopped) => {
+            if let Some(startup_tx) = startup_tx.take() {
+                let _ = startup_tx.send(Err(
+                    "NinjaTrader Replay stopped before chart history and account sync completed"
+                        .to_string(),
+                ));
+            }
+        }
         Ok(HostedReplayExit::Ended(reason)) => {
-            let event = HostedReplayExit::Ended(reason)
-                .into_internal_event(generation)
-                .expect("an ended Replay exit produces an end event");
-            let _ = internal_tx.send(event);
+            if let Some(startup_tx) = startup_tx.take() {
+                let _ = startup_tx.send(Err(format!(
+                    "NinjaTrader Replay ended before startup completed: {reason}"
+                )));
+            } else if let Some(event) =
+                HostedReplayExit::Ended(reason).into_internal_event(generation)
+            {
+                let _ = internal_tx.send(event);
+            }
         }
         Ok(HostedReplayExit::Failed(reason)) => {
             if let Some(startup_tx) = startup_tx.take() {
@@ -230,6 +261,464 @@ impl HostedReplayExit {
     }
 }
 
+fn hosted_replay_chart_request(
+    contract: &ContractSuggestion,
+    bar_type: BarType,
+    start: DateTime<Utc>,
+) -> Value {
+    // Anchor the history window at the selected Replay start. Without
+    // closestTimestamp the provider returns the most recent elements relative
+    // to real time, which for high-frequency shapes (1 tick, 1 volume) does
+    // not reach back before the Replay cutoff at all. A strict local cutoff is
+    // still applied while reading the response.
+    let _ = start;
+    json!({
+        "symbol": contract.id,
+        "chartDescription": hosted_replay_chart_description(bar_type),
+        "timeRange": {
+            "asMuchAsElements": ENGINE_MARKET_BAR_LIMIT,
+        }
+    })
+}
+
+fn hosted_replay_chart_description(bar_type: BarType) -> Value {
+    // Use the same chart description as the proven live market-data request.
+    // In particular Range is Tick/UnderlyingUnits-style `Tick` with a `Range`
+    // element unit; `underlyingType: "Custom"` is rejected by the provider
+    // unless a custom underlying is supplied.
+    bar_type.chart_description()
+}
+
+/// Read the bars carried by a hosted chart packet. A one-tick chart is served
+/// as a raw tick stream (`tks` with base timestamp `bt`, base price `bp`, and
+/// tick size `ts`) instead of a `bars` array, so each tick becomes a degenerate
+/// one-tick bar whose OHLC is its trade price.
+fn hosted_chart_bars(chart: &Value) -> Result<Vec<Bar>> {
+    let mut bars = Vec::new();
+    if let Some(raw_bars) = chart.get("bars").and_then(Value::as_array) {
+        for raw in raw_bars {
+            bars.push(parse_bar(raw).context("NinjaTrader Replay returned an invalid chart bar")?);
+        }
+    }
+    if chart.get("tks").is_some() {
+        let ticks = parse_raw_tick_packet(chart, i64::MIN, i64::MAX, None)
+            .context("NinjaTrader Replay returned an unreadable raw-tick chart packet")?;
+        bars.extend(ticks.into_iter().map(|tick| Bar {
+            ts_ns: tick.ts_ns,
+            open: tick.price,
+            high: tick.price,
+            low: tick.price,
+            close: tick.price,
+            volume: Some(tick.size),
+        }));
+    }
+    Ok(bars)
+}
+
+struct HostedReplayChart {
+    request_id: u64,
+    cutoff_ns: i64,
+    historical_id: Option<i64>,
+    realtime_id: Option<i64>,
+    end_of_history: bool,
+    closed_bars: Vec<Bar>,
+    boundary_forming: Option<Bar>,
+    history_rows_seen: usize,
+    history_rows_after_cutoff: usize,
+    boundary_rows_seen: usize,
+}
+
+impl HostedReplayChart {
+    fn new(request_id: u64, cutoff_ns: i64) -> Self {
+        Self {
+            request_id,
+            cutoff_ns,
+            historical_id: None,
+            realtime_id: None,
+            end_of_history: false,
+            closed_bars: Vec::new(),
+            boundary_forming: None,
+            history_rows_seen: 0,
+            history_rows_after_cutoff: 0,
+            boundary_rows_seen: 0,
+        }
+    }
+
+    fn accept_ack(&mut self, item: &Value) -> Result<()> {
+        anyhow::ensure!(
+            item.get("i").and_then(Value::as_u64) == Some(self.request_id),
+            "NinjaTrader Replay chart acknowledgment request ID did not match"
+        );
+        let data = item
+            .get("d")
+            .context("NinjaTrader Replay md/getChart acknowledgment omitted its data")?;
+        self.historical_id = data.get("historicalId").and_then(Value::as_i64);
+        self.realtime_id = data.get("realtimeId").and_then(Value::as_i64);
+        anyhow::ensure!(
+            self.historical_id.is_some_and(|id| id > 0)
+                && self.realtime_id.is_some_and(|id| id > 0),
+            "NinjaTrader Replay md/getChart acknowledgment omitted a valid historicalId or realtimeId"
+        );
+        Ok(())
+    }
+
+    fn subscription_ids(&self) -> impl Iterator<Item = i64> {
+        let historical = self.historical_id;
+        let realtime = self.realtime_id;
+        [historical, realtime]
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter_map(move |(index, id)| {
+                if index == 1 && Some(id) == historical {
+                    None
+                } else {
+                    Some(id)
+                }
+            })
+    }
+
+    fn observe_history_item(&mut self, item: &Value) -> Result<()> {
+        if item.get("e").and_then(Value::as_str) != Some("chart") {
+            return Ok(());
+        }
+        let Some(historical_id) = self.historical_id else {
+            bail!(
+                "NinjaTrader Replay chart data arrived before the md/getChart acknowledgment supplied subscription IDs"
+            );
+        };
+        let Some(charts) = item.pointer("/d/charts").and_then(Value::as_array) else {
+            return Ok(());
+        };
+        for chart in charts {
+            let chart_id = chart.get("id").and_then(Value::as_i64);
+            if chart_id != Some(historical_id) {
+                continue;
+            }
+            if chart.get("eoh").and_then(Value::as_bool) == Some(true) {
+                self.end_of_history = true;
+                continue;
+            }
+            if self.end_of_history {
+                continue;
+            }
+            let bars = hosted_chart_bars(chart)?;
+            if bars.is_empty() {
+                continue;
+            }
+            let status = chart.get("s").and_then(Value::as_str).context(
+                "NinjaTrader Replay historical chart packet omitted its documented source status; refusing ambiguous warmup",
+            )?;
+            match status {
+                "db" => {
+                    for bar in bars {
+                        self.history_rows_seen = self.history_rows_seen.saturating_add(1);
+                        if bar.ts_ns < self.cutoff_ns {
+                            anyhow::ensure!(
+                                self.closed_bars.len() < ENGINE_MARKET_BAR_LIMIT,
+                                "NinjaTrader Replay returned more historical bars than the requested bounded limit"
+                            );
+                            // Provider chart history is not guaranteed to be
+                            // chronological (chunks can arrive newest-first,
+                            // and Range bars may share timestamps), so the
+                            // warmup is stably sorted by timestamp before it
+                            // is installed.
+                            self.closed_bars.push(bar);
+                        } else {
+                            self.history_rows_after_cutoff =
+                                self.history_rows_after_cutoff.saturating_add(1);
+                        }
+                    }
+                }
+                "s" => {
+                    // NinjaTrader documents `s` as the in-progress bar at the
+                    // history/playback boundary. It is safe as a forming bar
+                    // only when its timestamp does not exceed the requested
+                    // replay start; future-dated boundary data is discarded.
+                    for bar in bars {
+                        self.boundary_rows_seen = self.boundary_rows_seen.saturating_add(1);
+                        if bar.ts_ns <= self.cutoff_ns {
+                            if let Some(current) = &self.boundary_forming {
+                                anyhow::ensure!(
+                                    bar.ts_ns >= current.ts_ns,
+                                    "NinjaTrader Replay boundary bars backtracked in time"
+                                );
+                                if bar.ts_ns == current.ts_ns {
+                                    self.boundary_forming = Some(bar);
+                                } else {
+                                    self.boundary_forming = Some(bar);
+                                }
+                            } else {
+                                self.boundary_forming = Some(bar);
+                            }
+                        }
+                    }
+                }
+                "" => {} // Real-time packet interleaved before explicit EOH.
+                source => bail!(
+                    "NinjaTrader Replay returned unknown chart source status {source:?} before EOH"
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_warmup(&mut self, bar_type: BarType) -> Result<()> {
+        anyhow::ensure!(
+            self.end_of_history,
+            "NinjaTrader Replay chart history did not send explicit end-of-history"
+        );
+        // The provider can deliver history chunks out of chronological order.
+        // A stable sort keeps source order for equal Range/volume timestamps.
+        self.closed_bars.sort_by_key(|bar| bar.ts_ns);
+        anyhow::ensure!(
+            !self.closed_bars.is_empty(),
+            "NinjaTrader Replay returned no closed historical bars before the requested start \
+             ({} history rows: {} kept, {} at/after the start; {} boundary rows). \
+             Choose a larger bar size or a start inside available market data.",
+            self.history_rows_seen,
+            self.closed_bars.len(),
+            self.history_rows_after_cutoff,
+            self.boundary_rows_seen,
+        );
+        anyhow::ensure!(
+            self.closed_bars.len() <= ENGINE_MARKET_BAR_LIMIT,
+            "NinjaTrader Replay chart history exceeded the requested bounded limit"
+        );
+        anyhow::ensure!(
+            self.closed_bars
+                .iter()
+                .all(|bar| bar.ts_ns < self.cutoff_ns),
+            "NinjaTrader Replay warmup contains a bar at or after the requested cutoff"
+        );
+        if bar_type.is_range()
+            && let (Some(last), Some(forming)) =
+                (self.closed_bars.last(), self.boundary_forming.as_ref())
+            && last.ts_ns == forming.ts_ns
+        {
+            // A boundary bar sharing the last closed timestamp cannot be
+            // ordered safely. Drop only the forming bar; the closed warmup
+            // history is still valid.
+            self.boundary_forming = None;
+        }
+        Ok(())
+    }
+}
+
+fn has_hosted_replay_live_chart_update(item: &Value, chart: &HostedReplayChart) -> bool {
+    if item.get("e").and_then(Value::as_str) != Some("chart") {
+        return false;
+    }
+    let Some(realtime_id) = chart.realtime_id else {
+        return false;
+    };
+    item.pointer("/d/charts")
+        .and_then(Value::as_array)
+        .is_some_and(|entries| {
+            entries.iter().any(|entry| {
+                entry.get("id").and_then(Value::as_i64) == Some(realtime_id)
+                    && entry.get("eoh").and_then(Value::as_bool) != Some(true)
+                    && entry
+                        .get("s")
+                        .and_then(Value::as_str)
+                        .is_some_and(|source| {
+                            source.is_empty() || (chart.end_of_history && source == "s")
+                        })
+            })
+        })
+}
+
+fn build_hosted_replay_warmup(
+    contract: &ContractSuggestion,
+    market_specs: Option<MarketSpecs>,
+    candle_mode: CandleMode,
+    start: DateTime<Utc>,
+    chart: &HostedReplayChart,
+) -> Result<MarketUpdate> {
+    anyhow::ensure!(
+        chart.closed_bars.len() > 0,
+        "NinjaTrader Replay warmup has no closed bars"
+    );
+    let mut series = LiveSeries::new();
+    // Distinct Range/volume/tick bars may share a source timestamp; the
+    // replay series preserves them in source order.
+    for bar in &chart.closed_bars {
+        series.push_replay_closed_bar_capped(bar, ENGINE_MARKET_BAR_LIMIT)?;
+    }
+    series.forming_bar = chart.boundary_forming.clone();
+    build_market_update(
+        contract,
+        market_specs,
+        candle_mode,
+        series.closed_bars.len(),
+        0,
+        format!(
+            "NinjaTrader md/getChart warmup | source broker chart | history {}/{} | cutoff {} UTC | {}",
+            series.closed_bars.len(),
+            ENGINE_MARKET_BAR_LIMIT,
+            start.to_rfc3339(),
+            if series.closed_bars.len() >= crate::strategy::MARKET_HISTORY_NATIVE_MINIMUM_BARS {
+                "native minimum ready"
+            } else {
+                "below native minimum; strategy arm will be blocked"
+            }
+        ),
+        0,
+        None,
+        None,
+        &series,
+    )
+    .context("build NinjaTrader Replay chart warmup snapshot")
+}
+
+async fn cancel_hosted_chart(write: &mut ReplayWrite, subscriptions: impl Iterator<Item = i64>) {
+    for (index, subscription_id) in subscriptions.enumerate() {
+        let body = json!({ "subscriptionId": subscription_id });
+        let request_id = 9_000_u64.saturating_add(index as u64);
+        let cancel = write.send(Message::Text(create_message(
+            "md/cancelChart",
+            request_id,
+            None,
+            Some(&body),
+        )));
+        if !matches!(
+            time::timeout(HOSTED_REPLAY_REQUEST_TIMEOUT, cancel).await,
+            Ok(Ok(()))
+        ) {
+            break;
+        }
+    }
+}
+
+fn apply_hosted_replay_chart_item(
+    item: &Value,
+    chart: &HostedReplayChart,
+    series: &mut LiveSeries,
+    live_bars: &mut usize,
+    bar_type: BarType,
+) -> Result<Option<(usize, Option<Bar>, Option<Bar>)>> {
+    if item.get("e").and_then(Value::as_str) != Some("chart") {
+        return Ok(None);
+    }
+    let before_closed_len = series.closed_bars.len();
+    let before_last_closed = series.closed_bars.last().cloned();
+    let before_forming = series.forming_bar.clone();
+    let Some(charts) = item.pointer("/d/charts").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    for chart_entry in charts {
+        if chart_entry.get("eoh").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let chart_id = chart_entry.get("id").and_then(Value::as_i64);
+        if chart_id != chart.realtime_id {
+            continue;
+        }
+        let source = chart_entry.get("s").and_then(Value::as_str).unwrap_or("");
+        if source == "db" {
+            continue;
+        }
+        anyhow::ensure!(
+            source.is_empty() || source == "s",
+            "NinjaTrader Replay real-time chart packet has unknown source status {source:?}"
+        );
+        let bars = hosted_chart_bars(chart_entry)?;
+        if bars.is_empty() {
+            continue;
+        }
+        let bar_count = bars.len();
+        for (index, bar) in bars.into_iter().enumerate() {
+            let is_last = index + 1 == bar_count;
+            match series.forming_bar.as_ref().map(|forming| forming.ts_ns) {
+                None => {
+                    if let Some(last) = series.closed_bars.last()
+                        && last.ts_ns == bar.ts_ns
+                        && *last == bar
+                    {
+                        // Duplicate of the last closed bar.
+                        continue;
+                    }
+                    series.forming_bar = Some(bar);
+                }
+                Some(ts_ns) if ts_ns == bar.ts_ns => {
+                    // Range/volume/tick bars can share one source timestamp and
+                    // cannot be ordered by it. A multi-bar packet is ordered by
+                    // the provider, so every distinct entry advances the bar. A
+                    // single entry is treated as a correction of forming.
+                    if bar_count > 1 && series.forming_bar.as_ref() != Some(&bar) {
+                        let closed = series.forming_bar.take().expect("forming bar checked");
+                        series.push_replay_closed_bar_capped(&closed, ENGINE_MARKET_BAR_LIMIT)?;
+                        *live_bars = live_bars.saturating_add(1);
+                    }
+                    series.forming_bar = Some(bar);
+                }
+                Some(ts_ns) if bar.ts_ns > ts_ns => {
+                    let closed = series.forming_bar.take().expect("forming bar checked");
+                    // Range/volume/tick bars can share one source timestamp;
+                    // the replay series preserves them in source order.
+                    series.push_replay_closed_bar_capped(&closed, ENGINE_MARKET_BAR_LIMIT)?;
+                    *live_bars = live_bars.saturating_add(1);
+                    series.forming_bar = Some(bar);
+                }
+                Some(_) if bar_type.is_range() => {
+                    bail!(
+                        "NinjaTrader Replay Range chart correction backtracked behind the active bar; refusing ambiguous strategy ordering"
+                    );
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    if before_closed_len == series.closed_bars.len()
+        && before_last_closed == series.closed_bars.last().cloned()
+        && before_forming == series.forming_bar
+    {
+        Ok(None)
+    } else {
+        Ok(Some((
+            before_closed_len,
+            before_last_closed,
+            before_forming,
+        )))
+    }
+}
+
+fn build_hosted_replay_live_update(
+    item: &Value,
+    chart: &HostedReplayChart,
+    series: &mut LiveSeries,
+    live_bars: &mut usize,
+    bar_type: BarType,
+    contract: &ContractSuggestion,
+    market_specs: MarketSpecs,
+    candle_mode: CandleMode,
+    start: DateTime<Utc>,
+) -> Result<Option<MarketUpdate>> {
+    let Some((before_closed_len, before_last_closed, before_forming)) =
+        apply_hosted_replay_chart_item(item, chart, series, live_bars, bar_type)?
+    else {
+        return Ok(None);
+    };
+    Ok(build_market_update(
+        contract,
+        Some(market_specs),
+        candle_mode,
+        series.closed_bars.len(),
+        *live_bars,
+        format!(
+            "NinjaTrader Replay chart stream {} | history {}/{} | cutoff {} UTC",
+            contract.name,
+            chart.closed_bars.len(),
+            ENGINE_MARKET_BAR_LIMIT,
+            start.to_rfc3339()
+        ),
+        before_closed_len,
+        before_last_closed,
+        before_forming,
+        series,
+    ))
+}
+
 async fn hosted_replay_worker_inner(
     replay_ws_url: &str,
     tokens: &TokenBundle,
@@ -237,7 +726,8 @@ async fn hosted_replay_worker_inner(
     options: &HostedReplayOptions,
     request_rx: &mut UserSocketCommandReceiver,
     stop_rx: &mut tokio::sync::watch::Receiver<bool>,
-    startup_tx: &mut Option<oneshot::Sender<Result<Vec<AccountInfo>, String>>>,
+    startup_tx: &mut Option<oneshot::Sender<Result<HostedReplayStartup, String>>>,
+    mut ready_rx: oneshot::Receiver<()>,
     internal_tx: &InternalEventSender,
     generation: u64,
     market_specs: MarketSpecs,
@@ -332,15 +822,20 @@ async fn hosted_replay_worker_inner(
         bail!("NinjaTrader Replay clock initialization failed: {message}");
     }
 
+    let chart_request_id = 4_u64;
+    let start_ns = effective_start
+        .timestamp_nanos_opt()
+        .context("NinjaTrader Replay start is outside the supported timestamp range")?;
+    let chart_request =
+        hosted_replay_chart_request(&options.contract, options.bar_type, effective_start);
     send_replay_request(
         &mut write,
-        "md/subscribeQuote",
-        4,
+        "md/getChart",
+        chart_request_id,
         None,
-        Some(&json!({ "symbol": options.contract.id })),
+        Some(&chart_request),
     )
     .await?;
-    wait_response(&mut read, 4, "subscribe to NinjaTrader Replay quotes").await?;
     let entity_types = [
         "account",
         "accountRiskStatus",
@@ -370,45 +865,44 @@ async fn hosted_replay_worker_inner(
 
     internal_tx
         .send(InternalEvent::UserSocketStatus(format!(
-            "Waiting for Replay quotes for {}; stream subscribed from {}; clock paused at 0%. Choose and arm an execution strategy to advance it (configured speed: {}%).",
+            "Waiting for Replay chart bars for {}; chart history requested before {}; clock paused at 0%. Choose and arm an execution strategy to advance it (configured speed: {}%).",
             options.contract.name,
             effective_start.to_rfc3339(),
             options.speed.percent()
         )))
         .map_err(|error| anyhow::anyhow!("replay status delivery failed: {error:?}"))?;
 
-    let mut quote_state = HostedQuoteState::default();
-    let mut diagnostics = HostedReplayQuoteDiagnostics::default();
-    let mut bars = HostedBarAggregator::new(options.bar_type);
+    let mut chart = HostedReplayChart::new(chart_request_id, start_ns);
     let mut series = LiveSeries::new();
     let mut live_bars = 0usize;
     let mut latest_clock_ns = None;
     let end_ns = effective_end.and_then(|end| end.timestamp_nanos_opt());
     let mut sync_id = Some(5_u64);
     let mut startup_completed = false;
+    let mut startup_accounts = None;
+    let mut pending_startup_entities = Vec::<Vec<EntityEnvelope>>::new();
+    let mut pre_ack_chart_items = Vec::<Value>::new();
+    let mut pending_live_chart_items = Vec::<Value>::new();
     let mut message_id = 5_u64;
     let mut pending_requests = HashMap::<u64, oneshot::Sender<Result<Value, String>>>::new();
     let mut heartbeat = time::interval(Duration::from_millis(options.config.heartbeat_ms.max(250)));
     heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     heartbeat.tick().await;
-    let mut quote_status = time::interval(Duration::from_secs(20));
-    quote_status.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
-    quote_status.tick().await;
-    let request_deadline = time::Instant::now() + HOSTED_REPLAY_REQUEST_TIMEOUT;
+    let request_deadline = time::Instant::now() + HOSTED_REPLAY_STARTUP_TIMEOUT;
+    let history_deadline = time::Instant::now() + HOSTED_REPLAY_HISTORY_TIMEOUT;
 
-    loop {
+    let result: Result<HostedReplayExit> = async {
+    'worker: loop {
         tokio::select! {
             biased;
             changed = stop_rx.changed() => {
                 if changed.is_err() || *stop_rx.borrow() {
-                    unsubscribe_quote(&mut write, options.contract.id).await;
-                    return Ok(HostedReplayExit::Stopped);
+                    break 'worker Ok(HostedReplayExit::Stopped);
                 }
             }
             outbound = request_rx.recv() => {
                 let Some(outbound) = outbound else {
-                    unsubscribe_quote(&mut write, options.contract.id).await;
-                    return Ok(HostedReplayExit::Stopped);
+                    break 'worker Ok(HostedReplayExit::Stopped);
                 };
                 if !startup_completed {
                     let _ = outbound.response_tx.send(Err("NinjaTrader Replay account sync is not ready".to_string()));
@@ -440,14 +934,11 @@ async fn hosted_replay_worker_inner(
                 write.send(Message::Text("[]".to_string())).await
                     .context("send NinjaTrader Replay WebSocket heartbeat")?;
             }
-            _ = quote_status.tick(), if diagnostics.market_updates == 0 => {
-                let _ = internal_tx.send(InternalEvent::UserSocketStatus(format!(
-                    "Waiting for Replay quotes; {}",
-                    diagnostics.summary()
-                )));
-            }
             _ = time::sleep_until(request_deadline), if !startup_completed => {
-                bail!("timed out waiting for the NinjaTrader Replay session user/syncRequest account response");
+                bail!("timed out waiting for NinjaTrader Replay chart history end-of-history and session account sync");
+            }
+            _ = time::sleep_until(history_deadline), if !chart.end_of_history => {
+                bail!("timed out waiting for explicit end-of-history from NinjaTrader Replay md/getChart");
             }
             next = read.next() => {
                 let raw = match next {
@@ -459,7 +950,7 @@ async fn hosted_replay_worker_inner(
                         bail!("NinjaTrader Replay WebSocket message exceeded the configured size limit")
                     }
                     Some(Ok(Message::Close(_))) | None => {
-                        return Ok(HostedReplayExit::Failed(
+                        break 'worker Ok(HostedReplayExit::Failed(
                             "provider closed the Replay WebSocket unexpectedly".to_string(),
                         ));
                     }
@@ -471,7 +962,7 @@ async fn hosted_replay_worker_inner(
                     continue;
                 }
                 if frame_type == 'c' {
-                    return Ok(HostedReplayExit::Failed(
+                    break 'worker Ok(HostedReplayExit::Failed(
                         "provider sent a Replay WebSocket close frame unexpectedly".to_string(),
                     ));
                 }
@@ -481,16 +972,13 @@ async fn hosted_replay_worker_inner(
                 let Some(Value::Array(items)) = payload else {
                     bail!("malformed NinjaTrader Replay WebSocket array frame");
                 };
-                diagnostics.websocket_array_frames = diagnostics.websocket_array_frames.saturating_add(1);
-
                 let mut sync_entities = Vec::<EntityEnvelope>::new();
 
                 for item in items {
-                    diagnostics.record_event_kind(&item);
                     let response_id = item.get("i").and_then(Value::as_u64);
                     let status = parse_status_code(&item);
+                    let mut handled_sync_response = false;
                     if let Some(clock) = parse_hosted_clock(&item) {
-                        diagnostics.replay_clock_events = diagnostics.replay_clock_events.saturating_add(1);
                         latest_clock_ns = Some(latest_clock_ns.map_or(clock.0.timestamp_nanos_opt().unwrap_or(0), |current: i64| current.max(clock.0.timestamp_nanos_opt().unwrap_or(0))));
                         let _ = internal_tx.send(InternalEvent::HostedReplayClock {
                             generation,
@@ -498,17 +986,63 @@ async fn hosted_replay_worker_inner(
                             speed: clock.1,
                         });
                         if end_ns.is_some_and(|end_ns| latest_clock_ns.is_some_and(|current| current >= end_ns)) {
-                            unsubscribe_quote(&mut write, options.contract.id).await;
-                            return Ok(HostedReplayExit::Ended(format!(
+                            break 'worker Ok(HostedReplayExit::Ended(format!(
                                 "reached optional end time {}",
                                 effective_end.expect("end_ns implies end").to_rfc3339()
                             )));
                         }
                     }
 
+                    if response_id == Some(chart_request_id) {
+                        if !status.is_some_and(|code| (200..300).contains(&code)) {
+                            let detail = parse_socket_response(&item)
+                                .err()
+                                .unwrap_or_else(|| "provider omitted a successful status code".to_string());
+                            bail!("NinjaTrader Replay md/getChart failed: {detail}");
+                        }
+                        chart.accept_ack(&item)?;
+                        for pending in std::mem::take(&mut pre_ack_chart_items) {
+                            chart.observe_history_item(&pending)?;
+                            if chart.end_of_history && !startup_completed {
+                                if pending_live_chart_items.len() >= 256 {
+                                    bail!("NinjaTrader Replay chart updates overflowed the bounded startup queue before account sync completed");
+                                }
+                                pending_live_chart_items.push(pending);
+                            }
+                        }
+                    }
+
+                    let is_chart_item = item.get("e").and_then(Value::as_str) == Some("chart");
+                    let mut current_chart_queued = false;
+                    let history_was_complete = chart.end_of_history;
+                    if is_chart_item {
+                        if chart.historical_id.is_none() {
+                            if pre_ack_chart_items.len() >= 256 {
+                                bail!("NinjaTrader Replay sent chart data before its acknowledgment and exceeded the bounded startup queue");
+                            }
+                            pre_ack_chart_items.push(item.clone());
+                        } else {
+                            chart.observe_history_item(&item)?;
+                            if (history_was_complete
+                                || chart.end_of_history
+                                || has_hosted_replay_live_chart_update(&item, &chart))
+                                && !startup_completed
+                            {
+                                if pending_live_chart_items.len() >= 256 {
+                                    bail!("NinjaTrader Replay chart updates overflowed the bounded startup queue before account sync completed");
+                                }
+                                pending_live_chart_items.push(item.clone());
+                                current_chart_queued = true;
+                            }
+                        }
+                    }
+
                     if matches_pending_sync_response(response_id, sync_id) {
+                        handled_sync_response = true;
                         if status.is_some_and(|code| !(200..300).contains(&code)) {
-                            let detail = parse_socket_response(&item).expect_err("non-success sync response");
+                            let detail = parse_socket_response(&item)
+                                .err()
+                                .unwrap_or_else(|| "provider omitted a successful status code".to_string());
                             bail!("NinjaTrader Replay user/syncRequest failed: {detail}");
                         }
                         let chunks = extract_admitted_entity_chunks(&item)?;
@@ -522,77 +1056,100 @@ async fn hosted_replay_worker_inner(
                             // initializeclock. Only bind its unique account, and verify it is
                             // owned by the authenticated user. Do not infer identity from its
                             // name; the API does not document an account-name prefix.
-                            let accounts = hosted_replay_session_accounts(&sync_entities, user_id)?;
-                            let Some(startup_tx) = startup_tx.take() else {
-                                bail!("NinjaTrader Replay startup handshake was already completed");
-                            };
-                            startup_tx.send(Ok(accounts)).map_err(|_| anyhow::anyhow!("NinjaTrader Replay startup receiver closed"))?;
-                            startup_completed = true;
+                            startup_accounts = Some(hosted_replay_session_accounts(&sync_entities, user_id)?);
                         }
                         if !sync_entities.is_empty() {
-                            send_user_entity_chunks(internal_tx, vec![std::mem::take(&mut sync_entities)]).await?;
+                            pending_startup_entities.push(std::mem::take(&mut sync_entities));
                         }
                         sync_id = None;
-                        continue;
+                    }
+
+                    if !startup_completed && chart.end_of_history && startup_accounts.is_some() {
+                        chart.validate_warmup(options.bar_type)?;
+                        let warmup = build_hosted_replay_warmup(
+                            &options.contract,
+                            Some(market_specs),
+                            options.candle_mode,
+                            effective_start,
+                            &chart,
+                        )?;
+                        let Some(startup_tx) = startup_tx.take() else {
+                            bail!("NinjaTrader Replay startup handshake was already completed");
+                        };
+                        startup_tx
+                            .send(Ok(HostedReplayStartup {
+                                accounts: startup_accounts.take().expect("checked above"),
+                                warmup,
+                            }))
+                            .map_err(|_| anyhow::anyhow!("NinjaTrader Replay startup receiver closed"))?;
+                        time::timeout(HOSTED_REPLAY_REQUEST_TIMEOUT, &mut ready_rx)
+                            .await
+                            .context("timed out installing NinjaTrader Replay warmup before reading live chart updates")?
+                            .context("NinjaTrader Replay session setup was abandoned before warmup installation")?;
+                        for entities in std::mem::take(&mut pending_startup_entities) {
+                            send_user_entity_chunks(internal_tx, vec![entities]).await?;
+                        }
+                        startup_completed = true;
+                    }
+
+                    if startup_completed && !pending_live_chart_items.is_empty() {
+                        for deferred in std::mem::take(&mut pending_live_chart_items) {
+                            if let Some(update) = build_hosted_replay_live_update(
+                                &deferred,
+                                &chart,
+                                &mut series,
+                                &mut live_bars,
+                                options.bar_type,
+                                &options.contract,
+                                market_specs,
+                                options.candle_mode,
+                                effective_start,
+                            )? {
+                                emit_hosted_replay_market(update, internal_tx).await?;
+                            }
+                        }
                     }
 
                     if let Some(request_id) = response_id {
                         if let Some(response_tx) = pending_requests.remove(&request_id) {
                             let _ = response_tx.send(parse_socket_response(&item));
-                            continue;
                         }
                     }
 
-                    let chunks = extract_admitted_entity_chunks(&item)?;
-                    if !chunks.is_empty() {
+                    let chunks = if handled_sync_response {
+                        Vec::new()
+                    } else {
+                        extract_admitted_entity_chunks(&item)?
+                    };
+                    if !chunks.is_empty() && !startup_completed {
+                        pending_startup_entities.extend(chunks);
+                    } else if !chunks.is_empty() {
                         send_user_entity_chunks(internal_tx, chunks).await?;
                     }
 
-                    if let Some(mut quote_ticks) = parse_hosted_quote_ticks(
-                        &item,
-                        options.contract.id,
-                        effective_start,
-                        effective_end,
-                        &mut quote_state,
-                        &mut diagnostics,
-                    )? {
-                        for tick in quote_ticks.drain(..) {
-                            let before_closed_len = series.closed_bars.len();
-                            let before_last_closed = series.closed_bars.last().cloned();
-                            let before_forming = series.forming_bar.clone();
-                            if let Some((closed, forming)) = bars.push_tick(
-                                tick.ts_ns,
-                                tick.last,
-                                tick.size.unwrap_or(0.0),
-                            ) {
-                                if let Some(closed) = closed {
-                                    series.push_closed_bar_capped(&closed, ENGINE_MARKET_BAR_LIMIT);
-                                    live_bars = live_bars.saturating_add(1);
-                                    diagnostics.closed_bars = diagnostics.closed_bars.saturating_add(1);
-                                }
-                                series.forming_bar = forming;
-                                if let Some(update) = build_market_update(
-                                    &options.contract,
-                                    Some(market_specs),
-                                    options.candle_mode,
-                                    series.closed_bars.len(),
-                                    live_bars,
-                                    format!("NinjaTrader Replay streaming {}", options.contract.name),
-                                    before_closed_len,
-                                    before_last_closed.clone(),
-                                    before_forming.clone(),
-                                    &series,
-                                ) {
-                                    emit_hosted_replay_market(update, internal_tx).await?;
-                                    diagnostics.market_updates = diagnostics.market_updates.saturating_add(1);
-                                }
-                            }
+                    if is_chart_item && startup_completed && !current_chart_queued {
+                        if let Some(update) = build_hosted_replay_live_update(
+                            &item,
+                            &chart,
+                            &mut series,
+                            &mut live_bars,
+                            options.bar_type,
+                            &options.contract,
+                            market_specs,
+                            options.candle_mode,
+                            effective_start,
+                        )? {
+                            emit_hosted_replay_market(update, internal_tx).await?;
                         }
                     }
                 }
             }
         }
     }
+    }
+    .await;
+    cancel_hosted_chart(&mut write, chart.subscription_ids()).await;
+    result
 }
 
 fn hosted_replay_session_accounts(
@@ -948,6 +1505,7 @@ fn validate_replay_market_specs(specs: MarketSpecs) -> Result<MarketSpecs> {
 
 struct HostedBarAggregator {
     bar_type: BarType,
+    range_threshold: f64,
     current_period_ns: Option<i64>,
     current: Option<Bar>,
     current_count: u32,
@@ -955,9 +1513,10 @@ struct HostedBarAggregator {
 }
 
 impl HostedBarAggregator {
-    fn new(bar_type: BarType) -> Self {
+    fn new(bar_type: BarType, tick_size: f64) -> Self {
         Self {
             bar_type,
+            range_threshold: f64::from(bar_type.value().max(1)) * tick_size,
             current_period_ns: None,
             current: None,
             current_count: 0,
@@ -1053,7 +1612,6 @@ impl HostedBarAggregator {
     }
 
     fn push_range_tick(&mut self, ts_ns: i64, price: f64) -> Option<(Option<Bar>, Option<Bar>)> {
-        let threshold = f64::from(self.bar_type.value().max(1));
         if self.current.is_none() {
             self.current = Some(new_hosted_bar(ts_ns, price, 1.0));
             return Some((None, self.current.clone()));
@@ -1063,7 +1621,8 @@ impl HostedBarAggregator {
         bar.high = bar.high.max(price);
         bar.low = bar.low.min(price);
         bar.close = price;
-        if bar.high - bar.low >= threshold {
+        const EPSILON: f64 = 1e-9;
+        if bar.high - bar.low >= self.range_threshold - EPSILON {
             let closed = self.current.take();
             return Some((closed, None));
         }
@@ -1085,6 +1644,34 @@ fn new_hosted_bar(ts_ns: i64, price: f64, size: f64) -> Bar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn replay_start() -> DateTime<Utc> {
+        "2026-01-02T10:00:00Z".parse().expect("UTC timestamp")
+    }
+
+    fn test_chart_bar(timestamp: &str, open: f64, high: f64, low: f64, close: f64) -> Value {
+        json!({
+            "timestamp": timestamp,
+            "open": open,
+            "high": high,
+            "low": low,
+            "close": close,
+            "volume": 1.0,
+        })
+    }
+
+    fn test_chart_item(id: i64, source: &str, bars: Vec<Value>) -> Value {
+        json!({ "e": "chart", "d": { "charts": [{ "id": id, "s": source, "bars": bars }] } })
+    }
+
+    fn ack_chart(chart: &mut HostedReplayChart, historical_id: i64, realtime_id: i64) {
+        chart
+            .accept_ack(&json!({
+                "i": chart.request_id,
+                "d": { "historicalId": historical_id, "realtimeId": realtime_id }
+            }))
+            .expect("valid chart acknowledgment");
+    }
 
     #[test]
     fn unsolicited_frames_without_ids_are_not_treated_as_sync_responses() {
@@ -1172,6 +1759,294 @@ mod tests {
             } if reason.contains("closed the Replay WebSocket")
         ));
         assert!(HostedReplayExit::Stopped.into_internal_event(17).is_none());
+    }
+
+    #[test]
+    fn hosted_chart_request_uses_only_one_time_range_strategy() {
+        let contract = ContractSuggestion {
+            id: 42,
+            name: "NQZ6".to_string(),
+            description: "Nasdaq".to_string(),
+            raw: json!({}),
+        };
+        let request = hosted_replay_chart_request(&contract, BarType::range(1), replay_start());
+        assert_eq!(
+            request["chartDescription"],
+            json!({
+                "underlyingType": "Tick",
+                "elementSize": 1,
+                "elementSizeUnit": "Range",
+                "withHistogram": false
+            })
+        );
+        let range = request.get("timeRange").expect("timeRange");
+        assert_eq!(range["asMuchAsElements"], ENGINE_MARKET_BAR_LIMIT);
+        assert!(range.get("closestTimestamp").is_none());
+        assert!(range.get("asFarAsTimestamp").is_none());
+
+        assert_eq!(
+            hosted_replay_chart_description(BarType::minute(1)),
+            BarType::minute(1).chart_description()
+        );
+    }
+
+    #[test]
+    fn hosted_chart_accepts_equal_ids_and_deduplicates_subscription_cleanup() {
+        let mut chart = HostedReplayChart::new(4, replay_start().timestamp_nanos_opt().unwrap());
+        ack_chart(&mut chart, 17, 17);
+        assert_eq!(chart.subscription_ids().collect::<Vec<_>>(), vec![17]);
+    }
+
+    #[test]
+    fn hosted_chart_routes_by_id_and_applies_strict_pre_start_cutoff() {
+        let cutoff = replay_start();
+        let cutoff_ns = cutoff.timestamp_nanos_opt().unwrap();
+        let prior = (cutoff - chrono::Duration::seconds(1)).to_rfc3339();
+        let at_cutoff = cutoff.to_rfc3339();
+        let mut chart = HostedReplayChart::new(4, cutoff_ns);
+        ack_chart(&mut chart, 17, 18);
+
+        chart
+            .observe_history_item(&test_chart_item(
+                99,
+                "db",
+                vec![test_chart_bar(&prior, 1.0, 2.0, 0.0, 1.5)],
+            ))
+            .expect("unrelated chart id ignored");
+        chart
+            .observe_history_item(&json!({ "e": "account", "d": {} }))
+            .expect("interleaved account item ignored by chart parser");
+        chart
+            .observe_history_item(&test_chart_item(
+                17,
+                "db",
+                vec![
+                    test_chart_bar(&prior, 1.0, 2.0, 0.0, 1.5),
+                    test_chart_bar(&at_cutoff, 2.0, 3.0, 1.0, 2.5),
+                ],
+            ))
+            .expect("historical chart data");
+        assert_eq!(chart.closed_bars.len(), 1);
+        assert_eq!(chart.closed_bars[0].ts_ns, cutoff_ns - 1_000_000_000);
+
+        chart
+            .observe_history_item(&json!({
+                "e": "chart",
+                "d": { "charts": [{ "id": 17, "eoh": true }] }
+            }))
+            .expect("explicit EOH");
+        chart
+            .validate_warmup(BarType::minute(1))
+            .expect("valid history");
+    }
+
+    #[test]
+    fn hosted_chart_requires_eoh_and_sorts_equal_or_out_of_order_history() {
+        let start_ns = replay_start().timestamp_nanos_opt().unwrap();
+        let prior = (replay_start() - chrono::Duration::seconds(1)).to_rfc3339();
+        let mut no_eoh = HostedReplayChart::new(4, start_ns);
+        ack_chart(&mut no_eoh, 17, 18);
+        no_eoh
+            .observe_history_item(&test_chart_item(
+                17,
+                "db",
+                vec![test_chart_bar(&prior, 1.0, 2.0, 0.0, 1.5)],
+            ))
+            .expect("valid history packet");
+        assert!(no_eoh.validate_warmup(BarType::minute(1)).is_err());
+
+        let mut same_timestamp = HostedReplayChart::new(4, start_ns);
+        ack_chart(&mut same_timestamp, 17, 18);
+        same_timestamp
+            .observe_history_item(&test_chart_item(
+                17,
+                "db",
+                vec![
+                    test_chart_bar(&prior, 1.0, 2.0, 0.0, 1.5),
+                    test_chart_bar(&prior, 1.5, 2.5, 1.0, 2.0),
+                ],
+            ))
+            .expect("range/volume history may share a source timestamp");
+        assert_eq!(same_timestamp.closed_bars.len(), 2);
+
+        let mut out_of_order = HostedReplayChart::new(4, start_ns);
+        ack_chart(&mut out_of_order, 17, 18);
+        out_of_order
+            .observe_history_item(&test_chart_item(
+                17,
+                "db",
+                vec![
+                    test_chart_bar("2026-01-02T09:59:58Z", 1.0, 2.0, 0.0, 1.5),
+                    test_chart_bar(&prior, 1.5, 2.5, 1.0, 2.0),
+                    test_chart_bar("2026-01-02T09:59:57Z", 2.0, 3.0, 1.5, 2.5),
+                ],
+            ))
+            .expect("provider history chunks may arrive out of order");
+        out_of_order.end_of_history = true;
+        out_of_order
+            .validate_warmup(BarType::minute(1))
+            .expect("warmup is stably sorted before installation");
+        let timestamps = out_of_order
+            .closed_bars
+            .iter()
+            .map(|bar| bar.ts_ns)
+            .collect::<Vec<_>>();
+        assert_eq!(timestamps.len(), 3);
+        assert!(timestamps.windows(2).all(|pair| pair[0] <= pair[1]));
+    }
+
+    #[test]
+    fn hosted_chart_reads_one_tick_raw_tick_history() {
+        let cutoff = replay_start();
+        let cutoff_ns = cutoff.timestamp_nanos_opt().unwrap();
+        let base_ms = cutoff_ns / 1_000_000 - 10;
+        let mut chart = HostedReplayChart::new(4, cutoff_ns);
+        ack_chart(&mut chart, 17, 18);
+        chart
+            .observe_history_item(&json!({
+                "e": "chart",
+                "d": { "charts": [{
+                    "id": 17,
+                    "s": "db",
+                    "bt": base_ms,
+                    "bp": 4000,
+                    "ts": 0.25,
+                    "tks": [
+                        {"t": 0, "p": 0, "s": 2.0},
+                        {"t": 1, "p": 1, "s": 1.0},
+                    ]
+                }]}
+            }))
+            .expect("raw tick history");
+
+        assert_eq!(chart.history_rows_seen, 2);
+        assert_eq!(chart.closed_bars.len(), 2);
+        assert_eq!(chart.closed_bars[0].close, 1000.0);
+        assert_eq!(chart.closed_bars[0].open, chart.closed_bars[0].close);
+        assert_eq!(chart.closed_bars[0].volume, Some(2.0));
+        assert_eq!(chart.closed_bars[1].close, 1000.25);
+    }
+
+    #[test]
+    fn hosted_chart_boundary_bar_is_capped_at_start_and_range_timestamp_ambiguity_drops_it() {
+        let cutoff = replay_start();
+        let cutoff_ns = cutoff.timestamp_nanos_opt().unwrap();
+        let prior = (cutoff - chrono::Duration::seconds(1)).to_rfc3339();
+        let after = (cutoff + chrono::Duration::seconds(1)).to_rfc3339();
+        let mut chart = HostedReplayChart::new(4, cutoff_ns);
+        ack_chart(&mut chart, 17, 18);
+        chart
+            .observe_history_item(&test_chart_item(
+                17,
+                "db",
+                vec![test_chart_bar(&prior, 1.0, 2.0, 0.0, 1.5)],
+            ))
+            .expect("history");
+        chart
+            .observe_history_item(&test_chart_item(
+                17,
+                "s",
+                vec![
+                    test_chart_bar(&cutoff.to_rfc3339(), 1.5, 2.0, 1.0, 1.8),
+                    test_chart_bar(&after, 1.8, 3.0, 1.5, 2.5),
+                ],
+            ))
+            .expect("boundary bar");
+        chart
+            .observe_history_item(&json!({
+                "e": "chart",
+                "d": { "charts": [{ "id": 17, "eoh": true }] }
+            }))
+            .expect("EOH");
+        chart
+            .validate_warmup(BarType::minute(1))
+            .expect("minute warmup");
+        assert_eq!(chart.boundary_forming.as_ref().unwrap().ts_ns, cutoff_ns);
+
+        let mut ambiguous = HostedReplayChart::new(4, cutoff_ns);
+        ack_chart(&mut ambiguous, 17, 18);
+        ambiguous.closed_bars.push(Bar {
+            ts_ns: cutoff_ns - 1,
+            open: 1.0,
+            high: 2.0,
+            low: 0.0,
+            close: 1.5,
+            volume: Some(1.0),
+        });
+        ambiguous.boundary_forming = Some(ambiguous.closed_bars[0].clone());
+        ambiguous.end_of_history = true;
+        ambiguous
+            .validate_warmup(BarType::range(1))
+            .expect("closed warmup stays valid when only the boundary bar is ambiguous");
+        assert!(
+            ambiguous.boundary_forming.is_none(),
+            "a boundary bar sharing the last closed timestamp must be dropped"
+        );
+    }
+
+    #[test]
+    fn hosted_live_chart_ignores_history_id_and_advances_realtime_id_in_order() {
+        let cutoff = replay_start();
+        let cutoff_ns = cutoff.timestamp_nanos_opt().unwrap();
+        let prior = (cutoff - chrono::Duration::seconds(1)).to_rfc3339();
+        let current = cutoff.to_rfc3339();
+        let next = (cutoff + chrono::Duration::seconds(1)).to_rfc3339();
+        let mut chart = HostedReplayChart::new(4, cutoff_ns);
+        ack_chart(&mut chart, 17, 18);
+        chart.end_of_history = true;
+        chart
+            .closed_bars
+            .push(parse_bar(&test_chart_bar(&prior, 1.0, 2.0, 0.0, 1.5)).unwrap());
+        let mut series = LiveSeries::new();
+        series
+            .push_replay_closed_bar_capped(&chart.closed_bars[0], ENGINE_MARKET_BAR_LIMIT)
+            .unwrap();
+        let mut live_bars = 0;
+
+        let history_id =
+            test_chart_item(17, "", vec![test_chart_bar(&current, 1.5, 2.0, 1.0, 1.8)]);
+        assert!(
+            apply_hosted_replay_chart_item(
+                &history_id,
+                &chart,
+                &mut series,
+                &mut live_bars,
+                BarType::minute(1)
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        let first = test_chart_item(18, "", vec![test_chart_bar(&current, 1.5, 2.0, 1.0, 1.8)]);
+        assert!(
+            apply_hosted_replay_chart_item(
+                &first,
+                &chart,
+                &mut series,
+                &mut live_bars,
+                BarType::minute(1)
+            )
+            .unwrap()
+            .is_some()
+        );
+        let second = test_chart_item(18, "", vec![test_chart_bar(&next, 1.8, 3.0, 1.5, 2.5)]);
+        assert!(
+            apply_hosted_replay_chart_item(
+                &second,
+                &chart,
+                &mut series,
+                &mut live_bars,
+                BarType::minute(1)
+            )
+            .unwrap()
+            .is_some()
+        );
+        assert_eq!(live_bars, 1);
+        assert_eq!(series.closed_bars.last().unwrap().ts_ns, cutoff_ns);
+        assert_eq!(
+            series.forming_bar.as_ref().unwrap().ts_ns,
+            cutoff_ns + 1_000_000_000
+        );
     }
 
     #[test]
@@ -1293,7 +2168,7 @@ mod tests {
 
     #[test]
     fn hosted_time_bars_form_and_close_incrementally() {
-        let mut bars = HostedBarAggregator::new(BarType::minute(1));
+        let mut bars = HostedBarAggregator::new(BarType::minute(1), 0.25);
         let (closed, forming) = bars.push_tick(60_000_000_000, 100.0, 1.0).unwrap();
         assert!(closed.is_none());
         assert_eq!(forming.unwrap().open, 100.0);
@@ -1303,5 +2178,44 @@ mod tests {
         let (closed, forming) = bars.push_tick(120_000_000_000, 103.0, 1.0).unwrap();
         assert_eq!(closed.unwrap().close, 102.0);
         assert_eq!(forming.unwrap().open, 103.0);
+    }
+
+    #[test]
+    fn hosted_range_threshold_uses_contract_ticks_and_closes_on_exact_boundary() {
+        let mut one_range = HostedBarAggregator::new(BarType::range(1), 0.25);
+        assert_eq!(one_range.range_threshold, 0.25);
+
+        let (_, forming) = one_range.push_tick(1, 100.0, 1.0).unwrap();
+        assert!(forming.is_some());
+        let (closed, forming) = one_range.push_tick(2, 100.249_999, 1.0).unwrap();
+        assert!(closed.is_none());
+        assert!(forming.is_some());
+
+        let (closed, forming) = one_range.push_tick(3, 100.25, 1.0).unwrap();
+        assert_eq!(closed.unwrap().close, 100.25);
+        assert!(forming.is_none());
+    }
+
+    #[test]
+    fn hosted_ten_range_threshold_converts_ticks_to_price_distance() {
+        let mut ten_range = HostedBarAggregator::new(BarType::range(10), 0.25);
+        assert_eq!(ten_range.range_threshold, 2.5);
+
+        let (_, _) = ten_range.push_tick(1, 100.0, 1.0).unwrap();
+        let (closed, _) = ten_range.push_tick(2, 102.5, 1.0).unwrap();
+        assert_eq!(closed.unwrap().close, 102.5);
+    }
+
+    #[test]
+    fn hosted_decimal_tick_range_closes_on_exact_boundary() {
+        let mut three_range = HostedBarAggregator::new(BarType::range(3), 0.1);
+        assert_eq!(three_range.range_threshold, 0.30000000000000004);
+
+        let (_, forming) = three_range.push_tick(1, 100.0, 1.0).unwrap();
+        assert!(forming.is_some());
+
+        let (closed, forming) = three_range.push_tick(2, 100.3, 1.0).unwrap();
+        assert_eq!(closed.unwrap().close, 100.3);
+        assert!(forming.is_none());
     }
 }

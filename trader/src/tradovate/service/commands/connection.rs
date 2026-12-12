@@ -270,6 +270,8 @@ pub(super) async fn enter_ninjatrader_replay(
     .await?;
     let accounts = started.accounts;
     let market_specs = started.market_specs;
+    let warmup = started.warmup;
+    let ready_tx = started.ready_tx;
     let selected_account_id = accounts.first().map(|account| account.id);
     let user_name = started
         .tokens
@@ -315,6 +317,25 @@ pub(super) async fn enter_ninjatrader_replay(
     });
     state.ninja_replay_stop_tx = Some(started.stop_tx);
     state.market_task = Some(started.task);
+
+    if let Some(session) = state.session.as_mut() {
+        let history_sequence = warmup.history_sequence;
+        let history_update = warmup.history_update;
+        apply_market_update(&mut session.market, warmup);
+        session.execution_runtime.market_update_sequence = Some(history_sequence);
+        session.execution_runtime.market_update_kind = history_update;
+        // Seed the bar barrier before the strategy can be armed. This snapshot
+        // is history only; it must never be interpreted as a live crossover.
+        session.execution_runtime.last_closed_bar_ts = latest_strategy_bar_ts(session);
+        session.execution_runtime.last_closed_bar_fingerprint =
+            latest_strategy_bar_fingerprint(session);
+        session.execution_runtime.last_summary =
+            "Replay chart history installed; waiting for strategy configuration.".to_string();
+        let _ = market_tx.send(display_market_snapshot(&session.market));
+    }
+    ready_tx.send(()).map_err(|_| {
+        anyhow::anyhow!("NinjaTrader Replay stream stopped before warmup installation completed")
+    })?;
 
     let _ = event_tx.send(ServiceEvent::Connected {
         broker: BrokerKind::Tradovate,

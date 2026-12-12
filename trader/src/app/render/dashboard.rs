@@ -154,7 +154,7 @@ impl App {
         if self.market.bars.is_empty() {
             let empty_state =
                 if self.session_kind.is_ninjatrader_replay() && self.selected_contract_ready() {
-                    "Waiting for Replay quotes."
+                    "Waiting for Replay chart bars."
                 } else {
                     "Select a contract to load history + live bars."
                 };

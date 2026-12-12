@@ -22,6 +22,7 @@ mod websocket;
 
 pub use chunked::download_replay_raw_ticks_chunked_to_cache;
 pub use metadata::{inspect_replay_download_contract, search_replay_download_contracts};
+pub(crate) use protocol::parse_raw_tick_packet;
 pub use protocol::{
     extract_historical_raw_ticks_from_chart_message,
     extract_historical_server_bars_from_chart_message, raw_tick_chart_request_body,

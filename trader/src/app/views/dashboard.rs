@@ -3,7 +3,7 @@ use super::super::*;
 impl App {
     fn dashboard_status_label(&self) -> String {
         if !self.session_kind.is_ninjatrader_replay()
-            || !self.status.starts_with("Waiting for Replay quotes")
+            || !self.status.starts_with("Waiting for Replay chart bars")
         {
             return self.status.clone();
         }
@@ -14,7 +14,7 @@ impl App {
             .as_deref()
             .or_else(|| {
                 self.status
-                    .strip_prefix("Waiting for Replay quotes for ")
+                    .strip_prefix("Waiting for Replay chart bars for ")
                     .and_then(|status| status.split_once(';').map(|(contract, _)| contract))
             })
             .unwrap_or("the selected contract");
@@ -30,7 +30,7 @@ impl App {
             "provider clock is paused"
         };
 
-        format!("Waiting for Replay quotes for {contract}; {clock_state}.")
+        format!("Waiting for Replay chart bars for {contract}; {clock_state}.")
     }
 
     pub(in crate::app) fn dashboard_summary_lines(&self) -> Vec<Line<'static>> {

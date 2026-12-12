@@ -757,7 +757,16 @@ impl App {
                         "Exact contract selected; coverage estimate unavailable, so dates remain user supplied."
                             .to_string()
                     };
-                    self.focus = Focus::ReplayDownloadStart;
+                    // The start-date field only exists on the session step.
+                    // On the instrument step, jumping to it would reset the
+                    // focus order to instrument search and trap the user.
+                    self.focus = if self.replay_downloader.ninja_stream
+                        && self.replay_downloader.stream_stage == StreamReplayStage::Market
+                    {
+                        Focus::ReplayDownloadBarType
+                    } else {
+                        Focus::ReplayDownloadStart
+                    };
                 }
                 #[cfg(not(feature = "replay"))]
                 let _ = (

@@ -29,6 +29,15 @@ pub(super) async fn set_execution_strategy_config(
         .execution_config
         .market_history_requirement(session.cfg.history_bars);
     let new_history = config.market_history_requirement(session.cfg.history_bars);
+    if session.session_kind == SessionKind::NinjaTraderReplay
+        && new_history.requested_bars > crate::tradovate::ENGINE_MARKET_BAR_LIMIT
+    {
+        bail!(
+            "selected strategy requires {} market bars, but NinjaTrader hosted Replay retains at most {}; choose shorter indicators or a supported strategy configuration",
+            new_history.requested_bars,
+            crate::tradovate::ENGINE_MARKET_BAR_LIMIT
+        );
+    }
     let selected_contract = session.selected_contract.clone();
     let should_refresh_market_history = selected_contract.is_some()
         && !session.replay_enabled
@@ -138,6 +147,7 @@ pub(super) fn arm_execution_strategy_command(
     {
         bail!("Lua strategies can only arm on the guarded cached Tradovate replay path");
     }
+    validate_hosted_replay_arm_readiness(session)?;
     let was_armed = session.execution_runtime.armed;
     arm_execution_strategy(session);
     if session.execution_runtime.armed
@@ -152,6 +162,31 @@ pub(super) fn arm_execution_strategy_command(
     }
     emit_execution_state(event_tx, session);
     emit_engine_history(event_tx, session);
+    Ok(())
+}
+
+pub(crate) fn validate_hosted_replay_arm_readiness(session: &SessionState) -> Result<()> {
+    if session.session_kind != SessionKind::NinjaTraderReplay {
+        return Ok(());
+    }
+    let requirement = session
+        .execution_config
+        .market_history_requirement(session.cfg.history_bars);
+    if requirement.requested_bars > crate::tradovate::ENGINE_MARKET_BAR_LIMIT {
+        bail!(
+            "NinjaTrader hosted Replay can retain at most {} market bars, but this strategy requests {}",
+            crate::tradovate::ENGINE_MARKET_BAR_LIMIT,
+            requirement.requested_bars
+        );
+    }
+    if session.market.history_loaded < requirement.requested_bars {
+        bail!(
+            "NinjaTrader hosted Replay is not ready to arm: loaded {} closed chart bars, strategy requires {} (warmup minimum {}). No sampled-quote fallback is available.",
+            session.market.history_loaded,
+            requirement.requested_bars,
+            requirement.warmup_bars
+        );
+    }
     Ok(())
 }
 

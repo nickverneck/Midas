@@ -86,10 +86,14 @@ impl App {
                         format!("Bar value: {}", downloader.bar_type.value()),
                         self.focus == Focus::ReplayDownloadBarValue,
                     ),
-                    styled_line(
+                ]);
+                if downloader.bar_type.supports_candle_mode() {
+                    form_lines.push(styled_line(
                         format!("Candles: {}", downloader.candle_mode.label()),
                         self.focus == Focus::ReplayDownloadCandleMode,
-                    ),
+                    ));
+                }
+                form_lines.extend([
                     Line::from(format!(
                         "Strategy: {} (configured next on F3)",
                         self.strategy.summary_label()
@@ -388,6 +392,10 @@ impl App {
                     Line::from(
                         "Only its unique session-sync account can receive strategy orders.",
                     ),
+                    Line::from("Bars come from NinjaTrader's hosted Replay chart stream."),
+                    Line::from("Hosted chart Replay may differ from cached raw-tick replay."),
+                    Line::from("Pre-start chart history loads before strategy arm."),
+                    Line::from("Insufficient chart history blocks strategy arm."),
                     Line::from(
                         "Clock starts paused; choose a strategy and explicitly arm it to resume.",
                     ),

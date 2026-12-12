@@ -282,14 +282,19 @@ impl App {
                     Focus::ReplayDownloadEndTime,
                     Focus::ReplayDownloadSubmit,
                 ],
-                StreamReplayStage::Market => vec![
-                    Focus::ReplayDownloadInstrument,
-                    Focus::ReplayDownloadContract,
-                    Focus::ReplayDownloadBarType,
-                    Focus::ReplayDownloadBarValue,
-                    Focus::ReplayDownloadCandleMode,
-                    Focus::ReplayDownloadSubmit,
-                ],
+                StreamReplayStage::Market => {
+                    let mut order = vec![
+                        Focus::ReplayDownloadInstrument,
+                        Focus::ReplayDownloadContract,
+                        Focus::ReplayDownloadBarType,
+                        Focus::ReplayDownloadBarValue,
+                    ];
+                    if self.replay_downloader.bar_type.supports_candle_mode() {
+                        order.push(Focus::ReplayDownloadCandleMode);
+                    }
+                    order.push(Focus::ReplayDownloadSubmit);
+                    order
+                }
             };
         }
         #[cfg(feature = "replay")]
